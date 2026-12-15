@@ -1,0 +1,23 @@
+{
+  "name": "rex-bot",
+  "version": "0.1.0",
+  "description": "Bots for Rex: reach your coding agents from Slack, GitHub, Linear, webhooks and schedules",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "rexbot": "bin/rexbot"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "check": "tsc -p .",
+    "test": "node --test \"test/*.test.ts\"",
+    "e2e": "node test/e2e/run.ts",
+    "e2e:claude": "node test/e2e/claude.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}

@@ -1,0 +1,225 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { agentArgv } from "../src/agent.ts";
+import { loadBots } from "../src/config.ts";
+import { Hub } from "../src/hub.ts";
+import { JobStore } from "../src/jobs.ts";
+import { makeHub, msg } from "./helpers.ts";
+
+test("routes by mention, label, explicit bot and connector default; ignores the rest", async () => {
+  const { hub } = makeHub({ alice: {}, bob: {} }, { chat: { type: "test", defaultBot: "bob" } });
+  assert.equal(hub.resolveBot(msg("hey @alice fix it"))?.name, "alice");
+  assert.equal(hub.resolveBot(msg("x", { labels: ["bot:alice"] }))?.name, "alice");
+  assert.equal(hub.resolveBot(msg("x", { bot: "alice" }))?.name, "alice");
+  assert.equal(hub.resolveBot(msg("mail alice@example.com"))?.name, "bob");
+  const { hub: noDefault } = makeHub({ alice: {} });
+  assert.equal(noDefault.resolveBot(msg("@alicea nothing")), undefined);
+  assert.equal(await noDefault.handle(msg("no bot here")), undefined);
+});
+
+test("refuses unlisted users once with the identity to add, and admits allowed ones", async () => {
+  const { hub, chat, rex } = makeHub({ alice: { allow: ["chat:u2"] } });
+  assert.equal(await hub.handle(msg("@alice go", { trusted: false })), undefined);
+  assert.match(chat.texts()[0], /`chat:u1`/);
+  assert.equal(rex.windows.length, 0);
+  const job = await hub.handle(msg("@alice go", { trusted: false, user: { id: "u2" }, thread: "t2" }));
+  assert.equal(job?.state, "running");
+  const { hub: wild } = makeHub({ alice: {} }, { chat: { type: "test", allow: ["chat:*"] } });
+  assert.ok(await wild.handle(msg("@alice go", { trusted: false })));
+});
+
+test("job lifecycle: window, prompt, env, ack, reply, finish without tail", async () => {
+  const { hub, rex, chat, home } = makeHub();
+  const job = (await hub.handle(msg("@alice add tests", { title: "Add tests" })))!;
+  const w = rex.windows[0];
+  assert.equal(w.session, "s-rexbot:alice");
+  assert.equal(w.label, "Add tests");
+  const promptFile = join(home, "jobs", job.id, "prompt.md");
+  assert.deepEqual(w.argv, ["agent", promptFile]);
+  assert.equal(w.env.REXBOT_JOB, job.id);
+  assert.equal(w.env.REXBOT_URL, "http://127.0.0.1:1");
+  assert.ok(!Object.values(w.env).includes(readFileSync(join(home, "jobs", job.id, "token"), "utf8")), "token stays out of Rex");
+  const prompt = readFileSync(promptFile, "utf8");
+  assert.match(prompt, /I am alice\./);
+  assert.match(prompt, /`rexbot reply "TEXT"`/);
+  assert.match(w.env.PATH, /^\/bin:/);
+  assert.match(prompt, /@alice add tests/);
+  assert.match(chat.texts()[0], new RegExp(`Job \`${job.id}\``));
+
+  await hub.reply(job, "halfway");
+  rex.screen.set(w.block, "noise");
+  await rex.exit(w.block, 0);
+  assert.equal(job.state, "done");
+  assert.deepEqual(chat.texts().slice(1), ["halfway"], "no tail after the agent replied");
+  assert.equal(new JobStore(home).jobs.get(job.id)?.state, "done", "state persisted");
+});
+
+test("exit without replies posts the terminal tail; non-zero exit fails", async () => {
+  const { hub, rex, chat } = makeHub();
+  const job = (await hub.handle(msg("@alice run")))!;
+  rex.screen.set("b1", Array.from({ length: 50 }, (_, i) => `line ${i}`).join("\n"));
+  await rex.exit("b1", 3);
+  assert.equal(job.state, "failed");
+  const last = chat.texts().at(-1)!;
+  assert.match(last, /^Failed \(exit 3\)\. Last output:/);
+  assert.match(last, /line 49/);
+  assert.doesNotMatch(last, /line 19\n/);
+});
+
+test("OSC 7501 status: blocked posts once per message, working resumes, done finishes", async () => {
+  const { hub, rex, chat } = makeHub();
+  const job = (await hub.handle(msg("@alice deploy")))!;
+  await rex.status("b1", "blocked", "Allow rm -rf build?");
+  await rex.status("b1", "blocked", "Allow rm -rf build?");
+  assert.equal(job.state, "needs_you");
+  assert.equal(chat.texts().filter((t) => t.startsWith("Needs you")).length, 1);
+  await rex.status("b1", "working");
+  assert.equal(job.state, "running");
+  await rex.status("b1", "done", "Deployed v2");
+  assert.equal(job.state, "done");
+  assert.equal(chat.texts().at(-1), "Deployed v2");
+  await rex.exit("b1", 1);
+  assert.equal(job.state, "done", "a finished job stays finished");
+});
+
+test("follow-ups: answer an ask, type into a live program, start a child job when it exited", async () => {
+  const { hub, rex, chat } = makeHub();
+  const job = (await hub.handle(msg("@alice migrate")))!;
+
+  const askId = await hub.ask(job, "Which database?", ["pg", "mysql"]);
+  assert.equal(job.state, "needs_you");
+  assert.match(chat.texts().at(-1)!, /Which database\?\nOptions: pg \/ mysql/);
+  const waiting = hub.answer(job, askId, 5000);
+  await hub.handle(msg("pg"));
+  assert.equal(await waiting, "pg");
+  assert.equal(job.state, "running");
+  assert.equal(job.ask, undefined);
+  assert.equal(rex.sent.length, 0, "an answer is not typed into the terminal");
+
+  await rex.status("b1", "blocked", "Continue?");
+  await hub.handle(msg("yes, continue"));
+  assert.deepEqual(rex.sent, [{ block: "b1", text: "yes, continue" }]);
+  assert.equal(job.state, "running");
+
+  await rex.exit("b1", 0);
+  const child = (await hub.handle(msg("now also update the docs", { user: { id: "u9" } })))!;
+  assert.notEqual(child.id, job.id);
+  assert.equal(child.parent, job.id);
+  assert.equal(child.workdir, job.workdir);
+  assert.equal(child.source.user.id, "u9");
+  assert.match(readFileSync(join(hub.store.jobDir(child.id), "prompt.md"), "utf8"), /Earlier in this thread[\s\S]*@alice migrate/);
+});
+
+test("ask times out to undefined and resolves empty when the job ends", async () => {
+  const { hub } = makeHub();
+  const job = (await hub.handle(msg("@alice x")))!;
+  const id = await hub.ask(job, "Q?");
+  assert.equal(await hub.answer(job, id, 10), undefined);
+  const waiting = hub.answer(job, id, 5000);
+  await hub.done(job, undefined, true);
+  assert.equal(await waiting, "");
+  await assert.rejects(hub.answer(job, "nope", 10), /no such question/);
+});
+
+test("follow-ups from unauthorized users in a thread are not delivered", async () => {
+  const { hub, rex } = makeHub({ alice: { allow: ["chat:u1"] } });
+  await hub.handle(msg("@alice go", { trusted: false }));
+  await hub.handle(msg("rm everything", { trusted: false, user: { id: "intruder" } }));
+  assert.equal(rex.sent.length, 0);
+  assert.equal(hub.store.list().length, 1);
+});
+
+test("followUpOnly messages never start a job", async () => {
+  const { hub } = makeHub();
+  assert.equal(await hub.handle(msg("@alice hello", { followUpOnly: true })), undefined);
+  assert.equal(hub.store.list().length, 0);
+});
+
+test("maxConcurrent queues jobs; queued jobs collect follow-ups and start when a slot frees", async () => {
+  const { hub, rex } = makeHub({ alice: { maxConcurrent: 1 } });
+  const a = (await hub.handle(msg("@alice one", { thread: "a" })))!;
+  const b = (await hub.handle(msg("@alice two", { thread: "b" })))!;
+  assert.equal(b.state, "queued");
+  await hub.handle(msg("more detail", { thread: "b" }));
+  assert.equal(rex.windows.length, 1);
+  await hub.done(a, "ok", false);
+  assert.equal(b.state, "running");
+  assert.equal(rex.windows.length, 2);
+  assert.match(readFileSync(join(hub.store.jobDir(b.id), "prompt.md"), "utf8"), /@alice two\n\nmore detail/);
+});
+
+test("cancel closes the window; a person closing the window cancels", async () => {
+  const { hub, rex } = makeHub();
+  const a = (await hub.handle(msg("@alice one", { thread: "a" })))!;
+  await hub.cancel(a);
+  assert.equal(a.state, "canceled");
+  assert.deepEqual(rex.closed, ["w1"]);
+  const b = (await hub.handle(msg("@alice two", { thread: "b" })))!;
+  await rex.emit("b2", "closed", {});
+  assert.equal(b.state, "canceled");
+});
+
+test("start failure fails the job and reports it", async () => {
+  const { hub, rex, chat } = makeHub();
+  rex.newWindow = async () => {
+    throw new Error("rex is down");
+  };
+  const job = (await hub.handle(msg("@alice go")))!;
+  assert.equal(job.state, "failed");
+  assert.match(chat.texts().at(-1)!, /Could not start: rex is down/);
+});
+
+test("repo bots run each job in its own git worktree", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "rexbot-repo-"));
+  const git = (...a: string[]) => execFileSync("git", ["-C", repo, ...a], { stdio: "pipe" });
+  git("init", "-q");
+  writeFileSync(join(repo, "README.md"), "hi");
+  git("add", ".");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+  const { hub, rex } = makeHub({ alice: { repo } });
+  const job = (await hub.handle(msg("@alice go")))!;
+  assert.equal(job.branch, `rexbot/alice/${job.id}`);
+  assert.ok(existsSync(join(job.workdir!, "README.md")));
+  assert.equal(rex.windows[0].cwd, job.workdir);
+});
+
+test("reconcile settles a job whose exit event was missed", async () => {
+  const { hub, rex } = makeHub();
+  const job = (await hub.handle(msg("@alice go")))!;
+  rex.procs.set("b1", { alive: false, exitCode: 2 });
+  await hub.reconcile();
+  assert.equal(job.state, "failed");
+  rex.procs.delete("b1");
+  const next = (await hub.handle(msg("@alice again", { thread: "t9" })))!;
+  rex.procs.delete("b2");
+  await hub.reconcile();
+  assert.equal(next.state, "canceled", "a vanished window cancels");
+});
+
+test("the claude preset pre-allows the rexbot callbacks", () => {
+  const vars = { prompt: "P", promptFile: "f", workdir: "w", jobId: "j", bot: "b" };
+  assert.deepEqual(agentArgv({ preset: "claude", args: ["--model", "x"] }, vars), ["claude", "--allowedTools=Bash(rexbot:*)", "--model", "x", "--", "P"]);
+  assert.deepEqual(agentArgv({ preset: "codex" }, vars), ["codex", "--", "P"]);
+  assert.deepEqual(agentArgv({ command: ["a", "--in={promptFile}", "{jobId}"] }, vars), ["a", "--in=f", "j"]);
+});
+
+test("automations start jobs that report to their address; reconcile settles stale jobs", async () => {
+  const { hub, rex, chat, home } = makeHub({
+    alice: { automations: [{ name: "digest", schedule: "0 9 * * *", prompt: "Summarize", reportTo: { connector: "chat", address: { room: "daily" } } }] },
+  });
+  const bot = hub.bots.get("alice")!;
+  const job = await hub.runAutomation(bot, bot.automations[0], new Date("2026-01-01T09:00:00Z"));
+  assert.equal(job.state, "running");
+  assert.deepEqual(chat.posts[0].address, { room: "daily" });
+  assert.match(readFileSync(join(hub.store.jobDir(job.id), "prompt.md"), "utf8"), /Summarize/);
+
+  // A restarted daemon finds the job's program has exited meanwhile.
+  rex.procs.set("b1", { alive: false, exitCode: 0 });
+  const restarted = new Hub({ ...hub.o, bots: loadBots(home), store: new JobStore(home), log: () => {} });
+  await restarted.reconcile();
+  assert.equal(restarted.store.jobs.get(job.id)?.state, "done");
+});

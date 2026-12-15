@@ -1,0 +1,380 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { agentArgv, composePrompt } from "./agent.ts";
+import type { Automation, BotConfig } from "./config.ts";
+import { type Cron, cronMatches, parseCron } from "./cron.ts";
+import { ACTIVE, FINISHED, type Job, type JobState, JobStore } from "./jobs.ts";
+import type { Rex, RexBlockEvent, RexEventStream } from "./rex.ts";
+import type { Address, Connector, ConnectorConfig, Inbound } from "./types.ts";
+
+const git = promisify(execFile);
+const TAIL_LINES = 30;
+const TAIL_CHARS = 3000;
+
+export interface HubOptions {
+  home: string;
+  bots: BotConfig[];
+  rex: Rex;
+  store: JobStore;
+  connectors: Map<string, Connector>;
+  connectorConfigs: Record<string, ConnectorConfig>;
+  /** Absolute path of the `rexbot` command; its directory leads the agent's PATH. */
+  rexbotBin: string;
+  /** Base URL of this daemon's HTTP API, given to agents. */
+  url: string;
+  log?: (...args: unknown[]) => void;
+}
+
+export class Hub {
+  o: HubOptions;
+  store: JobStore;
+  bots: Map<string, BotConfig>;
+  streams = new Map<string, RexEventStream>();
+  answerWaiters = new Map<string, () => void>();
+  lastBlocked = new Map<string, string>();
+  crons: { bot: BotConfig; automation: Automation; cron: Cron }[] = [];
+  timer?: NodeJS.Timeout;
+  sweeper?: NodeJS.Timeout;
+  log: (...args: unknown[]) => void;
+
+  constructor(o: HubOptions) {
+    this.o = o;
+    this.store = o.store;
+    this.bots = new Map(o.bots.map((b) => [b.name, b]));
+    this.log = o.log ?? ((...a) => console.error(new Date().toISOString(), ...a));
+    for (const bot of o.bots) {
+      for (const automation of bot.automations) this.crons.push({ bot, automation, cron: parseCron(automation.schedule) });
+    }
+  }
+
+  // ---- inbound ---------------------------------------------------------------
+
+  /** Route one inbound message: follow-up to its thread's job, or a new job for the bot it names. */
+  async handle(msg: Inbound): Promise<Job | undefined> {
+    const existing = this.store.forThread(msg.connector, msg.thread);
+    if (existing) {
+      const bot = this.bots.get(existing.bot);
+      if (bot && this.authorized(bot, msg)) return this.followUp(existing, msg);
+    }
+    if (msg.followUpOnly) return;
+    const bot = this.resolveBot(msg);
+    if (!bot) {
+      this.log(`no bot for message on ${msg.connector} (thread ${msg.thread})`);
+      return;
+    }
+    if (!this.authorized(bot, msg)) {
+      this.log(`refused ${msg.connector}:${msg.user.id} for bot ${bot.name}`);
+      if (msg.replyTo) {
+        await this.postTo(msg.connector, msg.replyTo, `I only take requests from people my owner allows. Ask them to add \`${msg.connector}:${msg.user.id}\` to ${bot.name}'s allow list.`);
+      }
+      return;
+    }
+    const job = this.store.create({
+      bot: bot.name,
+      prompt: msg.text,
+      source: { connector: msg.connector, thread: msg.thread, replyTo: msg.replyTo, user: msg.user, title: msg.title, url: msg.url },
+    });
+    await this.pump();
+    return job;
+  }
+
+  resolveBot(msg: Inbound): BotConfig | undefined {
+    const cfg = this.o.connectorConfigs[msg.connector] ?? {};
+    const pick = (name: unknown) => (typeof name === "string" ? this.bots.get(name) : undefined);
+    const byConfig = pick(cfg.bot) ?? pick(msg.bot);
+    if (byConfig) return byConfig;
+    for (const bot of this.bots.values()) {
+      if (new RegExp(`(^|[^\\w@])@${bot.name}(?![\\w-])`, "i").test(msg.text)) return bot;
+    }
+    for (const bot of this.bots.values()) {
+      if (msg.labels?.some((l) => l.toLowerCase() === `bot:${bot.name}`)) return bot;
+    }
+    return pick(cfg.defaultBot);
+  }
+
+  authorized(bot: BotConfig, msg: Inbound): boolean {
+    if (msg.trusted || msg.connector === "cli") return true;
+    const cfg = this.o.connectorConfigs[msg.connector] ?? {};
+    if (cfg.trusted === true) return true;
+    const allow = [...bot.allow, ...(Array.isArray(cfg.allow) ? (cfg.allow as string[]) : [])];
+    return allow.some((a) => a === "*" || a === `${msg.connector}:*` || a === `${msg.connector}:${msg.user.id}`);
+  }
+
+  async followUp(job: Job, msg: Inbound): Promise<Job> {
+    if (job.ask && job.ask.answer === undefined) {
+      job.ask.answer = msg.text;
+      job.state = "running";
+      this.store.event(job, "answer", msg.text);
+      this.answerWaiters.get(job.ask.id)?.();
+      return job;
+    }
+    if (job.state === "queued") {
+      job.prompt += `\n\n${msg.text}`;
+      this.store.event(job, "input", msg.text);
+      return job;
+    }
+    const proc = job.rex ? await this.o.rex.process(job.rex.session, job.rex.block).catch(() => null) : null;
+    if (job.rex && proc?.alive) {
+      await this.o.rex.send(job.rex.session, job.rex.block, msg.text);
+      if (job.state !== "running") this.lastBlocked.delete(job.id);
+      job.state = "running";
+      this.store.event(job, "input", msg.text);
+      return job;
+    }
+    const next = this.store.create({
+      bot: job.bot,
+      prompt: msg.text,
+      parent: job.id,
+      workdir: job.workdir,
+      branch: job.branch,
+      source: { ...job.source, user: msg.user },
+    });
+    await this.pump();
+    return next;
+  }
+
+  // ---- running jobs ----------------------------------------------------------
+
+  /** Start queued jobs while each bot is under its concurrency limit. */
+  async pump(): Promise<void> {
+    for (const job of this.store.list()) {
+      if (job.state !== "queued") continue;
+      const bot = this.bots.get(job.bot);
+      if (!bot) continue;
+      const active = this.store.list().filter((j) => j.bot === bot.name && ACTIVE.has(j.state)).length;
+      if (active >= bot.maxConcurrent) continue;
+      job.state = "running";
+      this.store.save(job);
+      try {
+        await this.start(bot, job);
+      } catch (e) {
+        this.store.event(job, "error", (e as Error).message);
+        await this.finish(job, "failed", `Could not start: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  async start(bot: BotConfig, job: Job): Promise<void> {
+    if (!job.workdir) {
+      if (bot.repo) {
+        job.branch = `rexbot/${bot.name}/${job.id}`;
+        job.workdir = join(this.o.home, "worktrees", bot.name, job.id);
+        mkdirSync(join(this.o.home, "worktrees", bot.name), { recursive: true });
+        await git("git", ["-C", bot.repo, "worktree", "add", "-b", job.branch, job.workdir, "HEAD"]);
+      } else {
+        job.workdir = bot.workdir ?? bot.dir;
+      }
+    }
+    const soulPath = join(bot.dir, "SOUL.md");
+    const soul = existsSync(soulPath) ? readFileSync(soulPath, "utf8") : "";
+    const prompt = composePrompt(bot, job, soul, job.parent ? this.history(job.parent) : undefined);
+    const promptFile = join(this.store.jobDir(job.id), "prompt.md");
+    writeFileSync(promptFile, prompt);
+
+    const session = await this.o.rex.ensureSession(`rexbot:${bot.name}`, bot.dir);
+    this.watch(session);
+    const title = (job.source.title ?? job.prompt).split("\n")[0].slice(0, 40).trim() || job.id;
+    const win = await this.o.rex.newWindow({
+      session,
+      label: title,
+      cwd: job.workdir,
+      argv: agentArgv(bot.agent, { prompt, promptFile, workdir: job.workdir, jobId: job.id, bot: bot.name }),
+      env: { REXBOT_URL: this.o.url, REXBOT_JOB: job.id, REXBOT_HOME: this.o.home, PATH: `${dirname(this.o.rexbotBin)}:${process.env.PATH ?? ""}` },
+    });
+    job.rex = { session, ...win };
+    this.store.event(job, "started", `rex ${session} ${win.window}`);
+    await this.post(job, `On it. Job \`${job.id}\` is running in Rex session \`rexbot:${bot.name}\`. Reply here to add context.`);
+  }
+
+  /** Text of a finished job and its replies, given to a follow-up job. */
+  history(id: string): string {
+    const lines: string[] = [];
+    for (let j = this.store.jobs.get(id); j; j = j.parent ? this.store.jobs.get(j.parent) : undefined) {
+      const replies = j.events.filter((e) => e.kind === "reply" || e.kind === "finished").map((e) => `  - ${e.text}`);
+      lines.unshift(`- Request: ${j.prompt}`, ...replies);
+    }
+    return lines.join("\n");
+  }
+
+  watch(session: string): void {
+    if (!this.streams.has(session)) this.streams.set(session, this.o.rex.events(session, (e) => void this.onRexEvent(e).catch((err) => this.log("rex event:", err))));
+  }
+
+  async onRexEvent(e: RexBlockEvent): Promise<void> {
+    const job = this.store.forBlock(e.block);
+    if (!job) return;
+    if (e.name === "program_status_changed" && e.payload.id === "") {
+      const record = (e.payload.record ?? {}) as { state?: string; msg?: string };
+      const msg = record.msg ?? "";
+      this.store.event(job, "status", `${record.state}${msg ? `: ${msg}` : ""}`);
+      if (record.state === "blocked" && !FINISHED.has(job.state)) {
+        job.state = "needs_you";
+        this.store.save(job);
+        if (this.lastBlocked.get(job.id) !== msg) {
+          this.lastBlocked.set(job.id, msg);
+          await this.post(job, `Needs you: ${msg || "the agent is waiting for input."} Reply here to answer.`);
+        }
+      } else if (record.state === "working" && job.state === "needs_you" && !job.ask) {
+        job.state = "running";
+        this.lastBlocked.delete(job.id);
+        this.store.save(job);
+      } else if (record.state === "done" || record.state === "error") {
+        await this.finish(job, record.state === "done" ? "done" : "failed", msg || undefined);
+      }
+    } else if (e.name === "child_exited") {
+      const code = typeof e.payload.exit_code === "number" ? e.payload.exit_code : null;
+      job.exitCode = code;
+      await this.finish(job, code === 0 ? "done" : "failed");
+    } else if (e.name === "closed" && !FINISHED.has(job.state)) {
+      await this.finish(job, "canceled", "The job's Rex window was closed.");
+    }
+  }
+
+  /** Move a job to a final state and report it, unless it is already there. */
+  async finish(job: Job, state: JobState, summary?: string): Promise<void> {
+    if (FINISHED.has(job.state)) {
+      this.store.save(job);
+      return;
+    }
+    job.state = state;
+    if (job.ask && job.ask.answer === undefined) {
+      job.ask.answer = "";
+      this.answerWaiters.get(job.ask.id)?.();
+    }
+    this.lastBlocked.delete(job.id);
+    let text = summary;
+    if (!text && !job.replied && job.rex) {
+      const tail = await this.tail(job);
+      const head = state === "done" ? "Finished." : `Failed${job.exitCode != null ? ` (exit ${job.exitCode})` : ""}.`;
+      text = tail ? `${head} Last output:\n\`\`\`\n${tail}\n\`\`\`` : head;
+    }
+    this.store.event(job, "finished", `${state}${text ? `: ${text}` : ""}`);
+    if (text) await this.post(job, text);
+    await this.pump();
+  }
+
+  async tail(job: Job): Promise<string> {
+    const out = await this.o.rex.capture(job.rex!.session, job.rex!.block).catch(() => "");
+    return out.trimEnd().split("\n").slice(-TAIL_LINES).join("\n").slice(-TAIL_CHARS);
+  }
+
+  async post(job: Job, text: string): Promise<void> {
+    if (!job.source.replyTo) return;
+    try {
+      await this.postTo(job.source.connector, job.source.replyTo, text);
+    } catch (e) {
+      this.store.event(job, "error", `post failed: ${(e as Error).message}`);
+      this.log(`post to ${job.source.connector} failed:`, e);
+    }
+  }
+
+  async postTo(connector: string, address: Address, text: string): Promise<void> {
+    const c = this.o.connectors.get(connector);
+    if (!c) throw new Error(`no connector "${connector}"`);
+    await c.post(address, text);
+  }
+
+  async cancel(job: Job): Promise<void> {
+    if (FINISHED.has(job.state)) return;
+    if (job.rex) await this.o.rex.closeWindow(job.rex.session, job.rex.window).catch(() => {});
+    await this.finish(job, "canceled", "Canceled.");
+  }
+
+  // ---- agent callbacks -------------------------------------------------------
+
+  async reply(job: Job, text: string): Promise<void> {
+    job.replied = true;
+    this.store.event(job, "reply", text);
+    if (job.source.replyTo) await this.postTo(job.source.connector, job.source.replyTo, text);
+  }
+
+  async ask(job: Job, question: string, options?: string[]): Promise<string> {
+    const id = randomBytes(4).toString("hex");
+    job.ask = { id, question, options };
+    job.state = "needs_you";
+    this.store.event(job, "ask", question);
+    const opts = options?.length ? `\nOptions: ${options.join(" / ")}` : "";
+    await this.post(job, `Question: ${question}${opts}\nReply here to answer.`);
+    return id;
+  }
+
+  /** Wait up to `ms` for the answer to ask `id`; undefined on timeout. */
+  async answer(job: Job, id: string, ms: number): Promise<string | undefined> {
+    if (job.ask?.id !== id) throw new Error("no such question");
+    if (job.ask.answer === undefined) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.answerWaiters.set(id, resolve);
+      const t = setTimeout(resolve, ms);
+      await promise;
+      clearTimeout(t);
+      this.answerWaiters.delete(id);
+    }
+    const answer = job.ask?.id === id ? job.ask.answer : undefined;
+    if (answer !== undefined) {
+      job.ask = undefined;
+      this.store.save(job);
+    }
+    return answer;
+  }
+
+  async done(job: Job, summary: string | undefined, failed: boolean): Promise<void> {
+    if (summary) job.replied = true;
+    await this.finish(job, failed ? "failed" : "done", summary);
+  }
+
+  // ---- lifecycle -------------------------------------------------------------
+
+  async runAutomation(bot: BotConfig, a: Automation, at = new Date()): Promise<Job> {
+    const minute = at.toISOString().slice(0, 16);
+    const job = this.store.create({
+      bot: bot.name,
+      prompt: a.prompt,
+      source: {
+        connector: a.reportTo?.connector ?? "schedule",
+        thread: `schedule:${bot.name}:${a.name}:${minute}`,
+        replyTo: a.reportTo?.address ?? null,
+        user: { id: "schedule", name: `automation ${a.name}` },
+        title: a.name,
+      },
+    });
+    await this.pump();
+    return job;
+  }
+
+  /** Resume watching jobs that were running when the daemon stopped, and settle the ones that ended. */
+  async reconcile(): Promise<void> {
+    for (const job of this.store.list()) {
+      if (!ACTIVE.has(job.state) || !job.rex) continue;
+      const p = await this.o.rex.process(job.rex.session, job.rex.block).catch(() => null);
+      if (!p) await this.finish(job, "canceled", "The job's Rex window is gone.");
+      else if (!p.alive) {
+        job.exitCode = p.exitCode;
+        await this.finish(job, p.exitCode === 0 ? "done" : "failed");
+      } else this.watch(job.rex.session);
+    }
+    await this.pump();
+  }
+
+  startScheduler(): void {
+    const tick = () => {
+      const now = new Date();
+      for (const { bot, automation, cron } of this.crons) {
+        if (cronMatches(cron, now)) void this.runAutomation(bot, automation, now).catch((e) => this.log(`automation ${automation.name}:`, e));
+      }
+      this.timer = setTimeout(tick, 60_000 - (Date.now() % 60_000) + 50);
+    };
+    this.timer = setTimeout(tick, 60_000 - (Date.now() % 60_000) + 50);
+    // Rex events missed while `rex events` restarts would leave jobs running forever.
+    this.sweeper = setInterval(() => void this.reconcile().catch((e) => this.log("reconcile:", e)), 30_000);
+  }
+
+  stop(): void {
+    clearTimeout(this.timer);
+    clearInterval(this.sweeper);
+    for (const s of this.streams.values()) s.stop();
+    for (const w of this.answerWaiters.values()) w();
+  }
+}
