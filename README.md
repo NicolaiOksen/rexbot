@@ -1,5 +1,4 @@
 # rexbot
-Brand New!
 
 Bots for Rex: message a coding agent from Slack, GitHub, Linear, a webhook or a
 schedule, and it works in a Rex window you can open and take over at any time. Modeled on

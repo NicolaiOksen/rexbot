@@ -95,7 +95,9 @@ every bot).
   trust menu is inherited from a trusted parent, so `$REXBOT_HOME` is trusted once by hand), or
   `agent.command`: any argv. Placeholders: `{prompt}`, `{promptFile}`, `{workdir}`,
   `{jobId}`, `{bot}`.
-- `repo`: each job gets `git worktree add -b rexbot/<bot>/<job>`. Without `repo`, jobs run
+- `repo`: each job gets `git worktree add -b rexbot/<bot>/<job>`. Worktrees whose jobs all
+  finished over 7 days ago are removed (only if clean); the branch stays, and a follow-up
+  restores the worktree from it. Without `repo`, jobs run
   in `workdir` (default: the bot folder).
 - Schedules are 5-field cron (`* , - /`), local time.
 

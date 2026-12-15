@@ -185,6 +185,13 @@ test("repo bots run each job in its own git worktree", async () => {
   assert.equal(job.branch, `rexbot/alice/${job.id}`);
   assert.ok(existsSync(join(job.workdir!, "README.md")));
   assert.equal(rex.windows[0].cwd, job.workdir);
+
+  await rex.exit(job.rex!.block, 0);
+  await hub.cleanWorktrees(Date.now() + 8 * 24 * 3600_000);
+  assert.ok(!existsSync(job.workdir!), "old finished worktree removed");
+  const next = (await hub.handle(msg("again")))!;
+  assert.equal(next.workdir, job.workdir);
+  assert.ok(existsSync(join(job.workdir!, "README.md")), "follow-up restores it from the branch");
 });
 
 test("reconcile settles a job whose exit event was missed", async () => {
@@ -198,6 +205,20 @@ test("reconcile settles a job whose exit event was missed", async () => {
   rex.procs.delete("b2");
   await hub.reconcile();
   assert.equal(next.state, "canceled", "a vanished window cancels");
+});
+
+test("a Rex error neither cancels a job nor starts a second agent on follow-up", async () => {
+  const { hub, rex } = makeHub();
+  const job = (await hub.handle(msg("@alice go")))!;
+  const real = rex.process.bind(rex);
+  rex.process = async () => {
+    throw new Error("rex: connection refused");
+  };
+  await hub.reconcile();
+  assert.equal(job.state, "running");
+  await assert.rejects(hub.handle(msg("more")));
+  assert.equal(hub.store.jobs.size, 1);
+  rex.process = real;
 });
 
 test("the claude preset pre-allows the rexbot callbacks", () => {

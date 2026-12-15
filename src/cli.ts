@@ -47,7 +47,8 @@ async function request(url: string, token: string, method: string, body?: unknow
 function daemonUrl(home: string): string {
   if (process.env.REXBOT_URL) return process.env.REXBOT_URL;
   const { host, port } = loadConfig(home).http;
-  return `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}`;
+  const h = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  return `http://${h.includes(":") ? `[${h}]` : h}:${port}`;
 }
 
 const admin = (home: string) => (method: string, path: string, body?: unknown) => request(daemonUrl(home) + path, adminToken(home), method, body).then((r) => r.data);
