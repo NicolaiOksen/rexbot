@@ -40,6 +40,7 @@ export class Hub {
   crons: { bot: BotConfig; automation: Automation; cron: Cron }[] = [];
   timer?: NodeJS.Timeout;
   sweeper?: NodeJS.Timeout;
+  lastClean = 0;
   log: (...args: unknown[]) => void;
 
   constructor(o: HubOptions) {
@@ -368,7 +369,11 @@ export class Hub {
       } else this.watch(job.rex.session);
     }
     await this.pump();
-    await this.cleanWorktrees();
+    // Hourly: a worktree that can't be removed (dirty) would otherwise log a failure every sweep.
+    if (Date.now() - this.lastClean >= 3_600_000) {
+      this.lastClean = Date.now();
+      await this.cleanWorktrees();
+    }
   }
 
   /** Remove worktrees whose jobs all finished over a week ago. The branch is kept, so a follow-up can restore it. */
@@ -381,6 +386,11 @@ export class Hub {
       const repo = this.bots.get(jobs[0].bot)?.repo;
       if (!repo || !existsSync(dir)) continue;
       if (jobs.some((j) => !FINISHED.has(j.state) || now - Date.parse(j.updatedAt) < WORKTREE_TTL_MS)) continue;
+      // An exited-job's agent may still sit at its prompt: it would be left in a deleted cwd. Rex errors count as alive.
+      const alive = await Promise.all(jobs.map(async (j) => j.rex && (await this.o.rex.process(j.rex.session, j.rex.block).then((p) => p?.alive, () => true))));
+      if (alive.some(Boolean)) continue;
+      // A follow-up may have claimed the worktree during the awaits above.
+      if ([...this.store.jobs.values()].some((j) => j.workdir === dir && !FINISHED.has(j.state))) continue;
       // No --force: a worktree with uncommitted changes stays for a person to look at.
       await git("git", ["-C", repo, "worktree", "remove", dir]).catch((e) => this.log(`worktree remove ${dir}:`, (e as Error).message));
     }
