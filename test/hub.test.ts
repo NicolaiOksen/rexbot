@@ -208,6 +208,28 @@ test("repo bots run each job in its own git worktree", async () => {
   const next = (await hub.handle(msg("again")))!;
   assert.equal(next.workdir, job.workdir);
   assert.ok(existsSync(join(job.workdir!, "README.md")), "follow-up restores it from the branch");
+
+  await rex.exit(next.rex!.block, 0);
+  // A removal still in flight must finish before a follow-up decides whether to restore.
+  git("worktree", "remove", "--force", job.workdir!);
+  git("worktree", "add", job.workdir!, job.branch!);
+  const gate = Promise.withResolvers<void>();
+  let removed = false;
+  hub.removing.set(job.workdir!, gate.promise.then(() => {
+    git("worktree", "remove", "--force", job.workdir!);
+    removed = true;
+  }));
+  let restoredAtStart = false;
+  const newWindow = rex.newWindow.bind(rex);
+  rex.newWindow = async (o) => {
+    restoredAtStart = removed && existsSync(join(job.workdir!, "README.md"));
+    return newWindow(o);
+  };
+  const pending = hub.handle(msg("once more"));
+  await new Promise((r) => setImmediate(r));
+  gate.resolve();
+  await pending;
+  assert.ok(restoredAtStart, "follow-up waits for the removal, then restores the worktree");
 });
 
 test("reconcile settles a job whose exit event was missed", async () => {
