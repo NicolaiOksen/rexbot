@@ -186,8 +186,24 @@ test("repo bots run each job in its own git worktree", async () => {
   assert.ok(existsSync(join(job.workdir!, "README.md")));
   assert.equal(rex.windows[0].cwd, job.workdir);
 
+  const later = Date.now() + 8 * 24 * 3600_000;
+  await hub.finish(job, "done", "ok");
+  await hub.cleanWorktrees(later);
+  assert.ok(existsSync(job.workdir!), "a worktree whose agent is still alive stays");
+
+  const process = rex.process;
+  rex.process = async () => {
+    // A follow-up claims the worktree while the hub is still checking agents.
+    hub.store.jobs.set("claim", { ...job, id: "claim", state: "running", rex: undefined });
+    return { alive: false, exitCode: 0 };
+  };
+  await hub.cleanWorktrees(later);
+  assert.ok(existsSync(job.workdir!), "a worktree claimed during the checks stays");
+  hub.store.jobs.delete("claim");
+  rex.process = process;
+
   await rex.exit(job.rex!.block, 0);
-  await hub.cleanWorktrees(Date.now() + 8 * 24 * 3600_000);
+  await hub.cleanWorktrees(later);
   assert.ok(!existsSync(job.workdir!), "old finished worktree removed");
   const next = (await hub.handle(msg("again")))!;
   assert.equal(next.workdir, job.workdir);
@@ -205,6 +221,15 @@ test("reconcile settles a job whose exit event was missed", async () => {
   rex.procs.delete("b2");
   await hub.reconcile();
   assert.equal(next.state, "canceled", "a vanished window cancels");
+});
+
+test("reconcile cleans worktrees at most hourly", async () => {
+  const { hub } = makeHub();
+  let cleans = 0;
+  hub.cleanWorktrees = async () => void cleans++;
+  await hub.reconcile();
+  await hub.reconcile();
+  assert.equal(cleans, 1);
 });
 
 test("a Rex error neither cancels a job nor starts a second agent on follow-up", async () => {

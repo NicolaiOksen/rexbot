@@ -41,6 +41,8 @@ export class Hub {
   timer?: NodeJS.Timeout;
   sweeper?: NodeJS.Timeout;
   lastClean = 0;
+  /** Worktrees being removed by cleanWorktrees; start() waits so it never opens an agent in one. */
+  removing = new Map<string, Promise<unknown>>();
   log: (...args: unknown[]) => void;
 
   constructor(o: HubOptions) {
@@ -170,7 +172,7 @@ export class Hub {
       } else {
         job.workdir = bot.workdir ?? bot.dir;
       }
-    } else if (bot.repo && job.branch && !existsSync(job.workdir)) {
+    } else if (bot.repo && job.branch && (await this.removing.get(job.workdir), !existsSync(job.workdir))) {
       // The parent's worktree was cleaned up; restore it from its branch.
       await git("git", ["-C", bot.repo, "worktree", "add", job.workdir, job.branch]);
     }
@@ -392,7 +394,10 @@ export class Hub {
       // A follow-up may have claimed the worktree during the awaits above.
       if ([...this.store.jobs.values()].some((j) => j.workdir === dir && !FINISHED.has(j.state))) continue;
       // No --force: a worktree with uncommitted changes stays for a person to look at.
-      await git("git", ["-C", repo, "worktree", "remove", dir]).catch((e) => this.log(`worktree remove ${dir}:`, (e as Error).message));
+      const removal = git("git", ["-C", repo, "worktree", "remove", dir]).catch((e) => this.log(`worktree remove ${dir}:`, (e as Error).message));
+      this.removing.set(dir, removal);
+      await removal;
+      this.removing.delete(dir);
     }
   }
 
