@@ -185,6 +185,51 @@ test("repo bots run each job in its own git worktree", async () => {
   assert.equal(job.branch, `rexbot/alice/${job.id}`);
   assert.ok(existsSync(join(job.workdir!, "README.md")));
   assert.equal(rex.windows[0].cwd, job.workdir);
+
+  const later = Date.now() + 8 * 24 * 3600_000;
+  await hub.finish(job, "done", "ok");
+  await hub.cleanWorktrees(later);
+  assert.ok(existsSync(job.workdir!), "a worktree whose agent is still alive stays");
+
+  const process = rex.process;
+  rex.process = async () => {
+    // A follow-up claims the worktree while the hub is still checking agents.
+    hub.store.jobs.set("claim", { ...job, id: "claim", state: "running", rex: undefined });
+    return { alive: false, exitCode: 0 };
+  };
+  await hub.cleanWorktrees(later);
+  assert.ok(existsSync(job.workdir!), "a worktree claimed during the checks stays");
+  hub.store.jobs.delete("claim");
+  rex.process = process;
+
+  await rex.exit(job.rex!.block, 0);
+  await hub.cleanWorktrees(later);
+  assert.ok(!existsSync(job.workdir!), "old finished worktree removed");
+  const next = (await hub.handle(msg("again")))!;
+  assert.equal(next.workdir, job.workdir);
+  assert.ok(existsSync(join(job.workdir!, "README.md")), "follow-up restores it from the branch");
+
+  await rex.exit(next.rex!.block, 0);
+  // A removal still in flight must finish before a follow-up decides whether to restore.
+  git("worktree", "remove", "--force", job.workdir!);
+  git("worktree", "add", job.workdir!, job.branch!);
+  const gate = Promise.withResolvers<void>();
+  let removed = false;
+  hub.removing.set(job.workdir!, gate.promise.then(() => {
+    git("worktree", "remove", "--force", job.workdir!);
+    removed = true;
+  }));
+  let restoredAtStart = false;
+  const newWindow = rex.newWindow.bind(rex);
+  rex.newWindow = async (o) => {
+    restoredAtStart = removed && existsSync(join(job.workdir!, "README.md"));
+    return newWindow(o);
+  };
+  const pending = hub.handle(msg("once more"));
+  await new Promise((r) => setImmediate(r));
+  gate.resolve();
+  await pending;
+  assert.ok(restoredAtStart, "follow-up waits for the removal, then restores the worktree");
 });
 
 test("reconcile settles a job whose exit event was missed", async () => {
@@ -198,6 +243,29 @@ test("reconcile settles a job whose exit event was missed", async () => {
   rex.procs.delete("b2");
   await hub.reconcile();
   assert.equal(next.state, "canceled", "a vanished window cancels");
+});
+
+test("reconcile cleans worktrees at most hourly", async () => {
+  const { hub } = makeHub();
+  let cleans = 0;
+  hub.cleanWorktrees = async () => void cleans++;
+  await hub.reconcile();
+  await hub.reconcile();
+  assert.equal(cleans, 1);
+});
+
+test("a Rex error neither cancels a job nor starts a second agent on follow-up", async () => {
+  const { hub, rex } = makeHub();
+  const job = (await hub.handle(msg("@alice go")))!;
+  const real = rex.process.bind(rex);
+  rex.process = async () => {
+    throw new Error("rex: connection refused");
+  };
+  await hub.reconcile();
+  assert.equal(job.state, "running");
+  await assert.rejects(hub.handle(msg("more")));
+  assert.equal(hub.store.jobs.size, 1);
+  rex.process = real;
 });
 
 test("the claude preset pre-allows the rexbot callbacks", () => {

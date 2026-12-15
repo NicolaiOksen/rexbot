@@ -7,12 +7,14 @@ import { agentArgv, composePrompt } from "./agent.ts";
 import type { Automation, BotConfig } from "./config.ts";
 import { type Cron, cronMatches, parseCron } from "./cron.ts";
 import { ACTIVE, FINISHED, type Job, type JobState, JobStore } from "./jobs.ts";
-import type { Rex, RexBlockEvent, RexEventStream } from "./rex.ts";
+import type { Rex, RexBlockEvent, RexEventStream, RexProcess } from "./rex.ts";
 import type { Address, Connector, ConnectorConfig, Inbound } from "./types.ts";
+import { mentions } from "./connectors/util.ts";
 
 const git = promisify(execFile);
 const TAIL_LINES = 30;
 const TAIL_CHARS = 3000;
+const WORKTREE_TTL_MS = 7 * 24 * 3600_000;
 
 export interface HubOptions {
   home: string;
@@ -38,6 +40,9 @@ export class Hub {
   crons: { bot: BotConfig; automation: Automation; cron: Cron }[] = [];
   timer?: NodeJS.Timeout;
   sweeper?: NodeJS.Timeout;
+  lastClean = 0;
+  /** Worktrees being removed by cleanWorktrees; start() waits so it never opens an agent in one. */
+  removing = new Map<string, Promise<unknown>>();
   log: (...args: unknown[]) => void;
 
   constructor(o: HubOptions) {
@@ -87,7 +92,7 @@ export class Hub {
     const byConfig = pick(cfg.bot) ?? pick(msg.bot);
     if (byConfig) return byConfig;
     for (const bot of this.bots.values()) {
-      if (new RegExp(`(^|[^\\w@])@${bot.name}(?![\\w-])`, "i").test(msg.text)) return bot;
+      if (mentions(msg.text, bot.name)) return bot;
     }
     for (const bot of this.bots.values()) {
       if (msg.labels?.some((l) => l.toLowerCase() === `bot:${bot.name}`)) return bot;
@@ -116,7 +121,7 @@ export class Hub {
       this.store.event(job, "input", msg.text);
       return job;
     }
-    const proc = job.rex ? await this.o.rex.process(job.rex.session, job.rex.block).catch(() => null) : null;
+    const proc = job.rex ? await this.o.rex.process(job.rex.session, job.rex.block) : null;
     if (job.rex && proc?.alive) {
       await this.o.rex.send(job.rex.session, job.rex.block, msg.text);
       if (job.state !== "running") this.lastBlocked.delete(job.id);
@@ -167,6 +172,9 @@ export class Hub {
       } else {
         job.workdir = bot.workdir ?? bot.dir;
       }
+    } else if (bot.repo && job.branch && (await this.removing.get(job.workdir), !existsSync(job.workdir))) {
+      // The parent's worktree was cleaned up; restore it from its branch.
+      await git("git", ["-C", bot.repo, "worktree", "add", job.workdir, job.branch]);
     }
     const soulPath = join(bot.dir, "SOUL.md");
     const soul = existsSync(soulPath) ? readFileSync(soulPath, "utf8") : "";
@@ -348,7 +356,14 @@ export class Hub {
   async reconcile(): Promise<void> {
     for (const job of this.store.list()) {
       if (!ACTIVE.has(job.state) || !job.rex) continue;
-      const p = await this.o.rex.process(job.rex.session, job.rex.block).catch(() => null);
+      let p: RexProcess | null;
+      try {
+        p = await this.o.rex.process(job.rex.session, job.rex.block);
+      } catch (e) {
+        // Rex unreachable is not "window gone": retry on the next sweep.
+        this.log(`reconcile ${job.id}:`, e);
+        continue;
+      }
       if (!p) await this.finish(job, "canceled", "The job's Rex window is gone.");
       else if (!p.alive) {
         job.exitCode = p.exitCode;
@@ -356,6 +371,34 @@ export class Hub {
       } else this.watch(job.rex.session);
     }
     await this.pump();
+    // Hourly: a worktree that can't be removed (dirty) would otherwise log a failure every sweep.
+    if (Date.now() - this.lastClean >= 3_600_000) {
+      this.lastClean = Date.now();
+      await this.cleanWorktrees();
+    }
+  }
+
+  /** Remove worktrees whose jobs all finished over a week ago. The branch is kept, so a follow-up can restore it. */
+  async cleanWorktrees(now = Date.now()): Promise<void> {
+    const byDir = new Map<string, Job[]>();
+    for (const j of this.store.jobs.values()) {
+      if (j.workdir && j.branch) byDir.set(j.workdir, [...(byDir.get(j.workdir) ?? []), j]);
+    }
+    for (const [dir, jobs] of byDir) {
+      const repo = this.bots.get(jobs[0].bot)?.repo;
+      if (!repo || !existsSync(dir)) continue;
+      if (jobs.some((j) => !FINISHED.has(j.state) || now - Date.parse(j.updatedAt) < WORKTREE_TTL_MS)) continue;
+      // An exited-job's agent may still sit at its prompt: it would be left in a deleted cwd. Rex errors count as alive.
+      const alive = await Promise.all(jobs.map(async (j) => j.rex && (await this.o.rex.process(j.rex.session, j.rex.block).then((p) => p?.alive, () => true))));
+      if (alive.some(Boolean)) continue;
+      // A follow-up may have claimed the worktree during the awaits above.
+      if ([...this.store.jobs.values()].some((j) => j.workdir === dir && !FINISHED.has(j.state))) continue;
+      // No --force: a worktree with uncommitted changes stays for a person to look at.
+      const removal = git("git", ["-C", repo, "worktree", "remove", dir]).catch((e) => this.log(`worktree remove ${dir}:`, (e as Error).message));
+      this.removing.set(dir, removal);
+      await removal;
+      this.removing.delete(dir);
+    }
   }
 
   startScheduler(): void {

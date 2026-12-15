@@ -133,11 +133,12 @@ test("github: signature check, mention comments, bot labels, review requests, fa
   assert.match(review.text, /^Review pull request a\/b#3/);
   assert.equal(githubMessage("pull_request", { action: "review_requested", pull_request: { number: 3 }, requested_reviewer: { login: "someone" } }, o), null);
 
-  const run = (conclusion: string) =>
-    githubMessage("workflow_run", { action: "completed", repository: { full_name: "a/b" }, workflow_run: { id: 9, name: "CI", conclusion, head_branch: "main", head_sha: "abcdef123", pull_requests: [{ number: 4 }] } }, o);
+  const run = (conclusion: string, head = "a/b") =>
+    githubMessage("workflow_run", { action: "completed", repository: { full_name: "a/b" }, workflow_run: { id: 9, name: "CI", conclusion, head_branch: "main", head_sha: "abcdef123", head_repository: { full_name: head }, pull_requests: [{ number: 4 }] } }, o);
   const failed = run("failure")!;
   assert.equal(failed.bot, "ci");
   assert.equal(failed.trusted, true);
+  assert.equal(run("failure", "evil/b")!.trusted, false, "fork runs go through the allow list");
   assert.deepEqual(failed.replyTo, { repo: "a/b", number: "4" });
   assert.equal(run("success"), null);
   assert.equal(githubMessage("workflow_run", { action: "completed", workflow_run: { conclusion: "failure" } }, { bots: [] }), null, "no ciBot, no CI jobs");
