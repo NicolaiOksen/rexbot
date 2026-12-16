@@ -4,6 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { type Obj, obj, str } from "./connectors/util.ts";
 
 export interface RexWindow {
+  session: string;
   window: string;
   block: string;
 }
@@ -26,7 +27,7 @@ export interface RexEventStream {
 }
 
 export interface NewWindow {
-  session: string;
+  sessionLabel: string;
   label: string;
   cwd: string;
   argv: string[];
@@ -35,7 +36,7 @@ export interface NewWindow {
 
 /** The subset of Rex that rexbot drives. `RexCli` implements it with the `rex` command. */
 export interface Rex {
-  ensureSession(label: string, cwd: string): Promise<string>;
+  /** Open a job window in the session labelled `sessionLabel`; a missing session is created around this window, so it has no blank shell tab. */
   newWindow(opts: NewWindow): Promise<RexWindow>;
   /** Type text into a terminal and press Return. */
   send(session: string, block: string, text: string): Promise<void>;
@@ -69,19 +70,23 @@ export class RexCli implements Rex {
     return obj(JSON.parse(await this.run(flagged)));
   }
 
-  async ensureSession(label: string, cwd: string): Promise<string> {
-    const sessions = (await this.json(["ls"])).sessions;
-    const found = Array.isArray(sessions) ? sessions.map(obj).find((s) => s.label === label) : undefined;
-    if (found) return str(found.session_id);
-    return str((await this.json(["new", label, "-c", cwd, "--window", "home"])).session_id);
-  }
-
   async newWindow(o: NewWindow): Promise<RexWindow> {
     // `rex window new` has no --env flag (Rex 2275), so the environment travels as an `env K=V` prefix.
     const env = Object.entries(o.env).map(([k, v]) => `${k}=${v}`);
-    const r = await this.json(["window", "new", o.label, "-s", o.session, "-c", o.cwd, "--keep-open", "--focus=false", "--", "env", ...env, ...o.argv]);
+    const command = ["--", "env", ...env, ...o.argv];
+    const sessions = (await this.json(["ls"])).sessions;
+    const found = Array.isArray(sessions) ? sessions.map(obj).find((s) => s.label === o.sessionLabel) : undefined;
+    if (!found) {
+      // `rex new` always opens a first window: make it the job's, not a shell.
+      const r = await this.json(["new", o.sessionLabel, "-c", o.cwd, "--window", o.label, "--keep-open", ...command]);
+      const first = obj(Array.isArray(r.initial_windows) ? r.initial_windows[0] : undefined);
+      const blocks = Array.isArray(first.block_ids) ? first.block_ids : [];
+      return { session: str(r.session_id), window: str(first.window_id), block: str(blocks[0]) };
+    }
+    const session = str(found.session_id);
+    const r = await this.json(["window", "new", o.label, "-s", session, "-c", o.cwd, "--keep-open", "--focus=false", ...command]);
     const blocks = Array.isArray(r.block_ids) ? r.block_ids : [];
-    return { window: str(r.window_id), block: str(blocks[0]) };
+    return { session, window: str(r.window_id), block: str(blocks[0]) };
   }
 
   async send(session: string, block: string, text: string): Promise<void> {

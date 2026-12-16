@@ -321,14 +321,71 @@ test("automations start jobs that report to their address; reconcile settles sta
   const bot = hub.bots.get("alice")!;
   const job = await hub.runAutomation(bot, bot.automations[0], new Date("2026-01-01T09:00:00Z"));
   assert.equal(job.state, "running");
-  assert.deepEqual(chat.posts[0].address, { room: "daily" });
+  await rex.status(job.rex!.block, "blocked", "Allow?");
+  assert.equal(job.state, "needs_you");
+  assert.equal(chat.posts.length, 0, "no start notice or unanswerable prompt in the report channel");
   assert.match(readFileSync(join(hub.store.jobDir(job.id), "prompt.md"), "utf8"), /Summarize/);
+  await hub.done(job, "Digest ready", false);
+  assert.deepEqual(chat.posts, [{ address: { room: "daily" }, text: "Digest ready" }]);
 
   // A restarted daemon finds the job's program has exited meanwhile.
   rex.procs.set("b1", { alive: false, exitCode: 0 });
   const restarted = new Hub({ ...hub.o, bots: loadBots(home), store: new JobStore(home), log: () => {} });
   await restarted.reconcile();
   assert.equal(restarted.store.jobs.get(job.id)?.state, "done");
+});
+
+test("the scheduler runs a missed slot once, late, and only the latest one", async () => {
+  const { hub } = makeHub({
+    alice: {
+      automations: [
+        { name: "weekly", schedule: "30 15 * * *", prompt: "Report" },
+        { name: "hourly", schedule: "0 * * * *", prompt: "Ping" },
+      ],
+    },
+  });
+  const now = new Date(2026, 11, 22, 18, 0, 30);
+  const since = new Date(now.getTime() - 5 * 3600_000);
+  hub.runDue(since, now);
+  const slot = (name: string, h: number, m: number) => `schedule:alice:${name}:${new Date(2026, 11, 22, h, m).toISOString().slice(0, 16)}`;
+  assert.deepEqual(hub.store.list().map((j) => j.source.thread).sort(), [slot("hourly", 18, 0), slot("weekly", 15, 30)].sort());
+  // A restart re-scans the same window: slots that already have a job stay put.
+  hub.runDue(since, now);
+  assert.equal(hub.store.list().length, 2);
+  // A slot older than the window is skipped: 15:30 is 5h01m before 20:31.
+  const fresh = makeHub({ alice: { automations: [{ name: "weekly", schedule: "30 15 * * *", prompt: "Report" }] } }).hub;
+  const late = new Date(2026, 11, 22, 20, 31);
+  fresh.runDue(new Date(late.getTime() - 5 * 3600_000), late);
+  assert.equal(fresh.store.list().length, 0);
+});
+
+test("the scheduler only catches up slots missed since the last saved tick", () => {
+  const every = { alice: { automations: [{ name: "now", schedule: "* * * * *", prompt: "Ping" }] } };
+  // Config edited and daemon restarted right after a tick: the new automation's current slot has nothing missed before it.
+  const edited = makeHub(every);
+  writeFileSync(join(edited.home, "last-tick"), String(Date.now()));
+  edited.hub.startScheduler();
+  edited.hub.stop();
+  assert.equal(edited.hub.store.list().length, 0);
+  // No saved tick (first start): the window is the 5h catch-up.
+  const first = makeHub(every);
+  first.hub.startScheduler();
+  first.hub.stop();
+  assert.equal(first.hub.store.list().length, 1);
+  assert.ok(Number(readFileSync(join(first.home, "last-tick"), "utf8")) > 0);
+});
+
+test("a last-tick file the scheduler cannot write is logged, not thrown", () => {
+  const { hub, home } = makeHub();
+  writeFileSync(join(home, "last-tick"), "0", { mode: 0o444 });
+  const logs: unknown[][] = [];
+  hub.log = (...a) => void logs.push(a);
+  try {
+    hub.startScheduler();
+  } finally {
+    hub.stop();
+  }
+  assert.match(String(logs[0]?.[0]), /last tick/);
 });
 
 test("loadBots rejects agent commands the `env` prefix would misread", () => {

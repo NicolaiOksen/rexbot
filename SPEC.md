@@ -36,7 +36,7 @@ real terminal in a Rex session, so you can step in at any point from any Rex cli
 | Message | Normalized inbound request: connector, user, text, thread key, reply address, optional bot/labels. |
 | Job | One unit of work for one bot, started by a message or automation. Runs in one Rex window. |
 | Thread | Connector-scoped conversation key. Later messages in a thread go to the thread's latest job. |
-| Automation | A cron schedule in `bot.json` that starts a job and reports to a connector address. |
+| Automation | A cron schedule in `bot.json` that starts a job and reports to a connector address. A slot missed in the last 5 hours (daemon down, machine asleep) runs once when the daemon next ticks; the daemon records its last tick in `last-tick` in the rexbot home, and a first start with no record looks back the full 5 hours. |
 
 ## Layout
 
