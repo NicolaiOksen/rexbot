@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -38,4 +38,16 @@ esac
   assert.deepEqual(await rex.process("s", "exited"), { alive: false, exitCode: 3 });
   assert.equal(await rex.process("s", "gone"), null);
   await assert.rejects(rex.process("s", "down"), /connection refused/);
+});
+
+test("RexCli.newWindow passes the environment as an `env K=V` command prefix, not an --env flag", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rexbot-rex-"));
+  const bin = join(dir, "rex");
+  writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/argv"\necho '{"window_id":"w1","block_ids":["b1"]}'\n`);
+  chmodSync(bin, 0o755);
+  const w = await new RexCli(bin).newWindow({ label: "job", session: "s", cwd: "/tmp", env: { A: "1", B: "x y" }, argv: ["agent", "--flag"] });
+  assert.deepEqual(w, { window: "w1", block: "b1" });
+  const argv = readFileSync(join(dir, "argv"), "utf8").trimEnd().split("\n");
+  assert.ok(!argv.includes("--env"));
+  assert.deepEqual(argv.slice(argv.indexOf("--") + 1), ["env", "A=1", "B=x y", "agent", "--flag"]);
 });
