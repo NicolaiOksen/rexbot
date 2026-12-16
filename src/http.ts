@@ -95,7 +95,10 @@ export function createApi(hub: Hub, adminToken: string, hooks: Map<string, HttpH
     }
 
     if (!isAdmin) return { status: 401, body: { error: "bad token" } };
-    if (req.method === "GET" && parts[1] === "jobs" && parts.length === 2) return { status: 200, body: hub.store.list() };
+    if (req.method === "GET" && parts[1] === "jobs" && parts.length === 2) {
+      const all = req.url.searchParams.has("all");
+      return { status: 200, body: hub.store.list().filter((j) => all || !FINISHED.has(j.state)).map(({ events: _, ...j }) => j) };
+    }
     if (req.method === "GET" && job && parts.length === 3) return { status: 200, body: job };
     if (req.method === "POST" && job && parts[3] === "cancel") {
       await hub.cancel(job);

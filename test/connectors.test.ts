@@ -119,8 +119,9 @@ test("github: signature check, mention comments, bot labels, review requests, fa
   const comment = (text: string, user = { login: "octo", type: "User" }) =>
     githubMessage("issue_comment", { action: "created", repository: { full_name: "a/b" }, issue: { number: 1 }, comment: { body: text, user } }, o);
   assert.ok(comment("@rexbot hi"));
-  assert.equal(comment("no mention"), null);
-  assert.equal(comment("email alice@x.com"), null);
+  assert.equal(comment("no mention")?.followUpOnly, true, "unmentioned comments only follow up");
+  assert.equal(comment("@alice hi")?.followUpOnly, undefined);
+  assert.equal(comment("email alice@x.com")?.followUpOnly, true);
   assert.equal(comment("@alice hi", { login: "rexbot", type: "User" }), null, "own comments ignored");
   assert.equal(comment("@alice hi", { login: "dependabot", type: "Bot" }), null);
 
@@ -133,11 +134,12 @@ test("github: signature check, mention comments, bot labels, review requests, fa
   assert.match(review.text, /^Review pull request a\/b#3/);
   assert.equal(githubMessage("pull_request", { action: "review_requested", pull_request: { number: 3 }, requested_reviewer: { login: "someone" } }, o), null);
 
-  const run = (conclusion: string) =>
-    githubMessage("workflow_run", { action: "completed", repository: { full_name: "a/b" }, workflow_run: { id: 9, name: "CI", conclusion, head_branch: "main", head_sha: "abcdef123", pull_requests: [{ number: 4 }] } }, o);
+  const run = (conclusion: string, head = "a/b") =>
+    githubMessage("workflow_run", { action: "completed", repository: { full_name: "a/b" }, workflow_run: { id: 9, name: "CI", conclusion, head_branch: "main", head_sha: "abcdef123", head_repository: { full_name: head }, pull_requests: [{ number: 4 }] } }, o);
   const failed = run("failure")!;
   assert.equal(failed.bot, "ci");
   assert.equal(failed.trusted, true);
+  assert.equal(run("failure", "evil/b")!.trusted, false, "fork runs go through the allow list");
   assert.deepEqual(failed.replyTo, { repo: "a/b", number: "4" });
   assert.equal(run("success"), null);
   assert.equal(githubMessage("workflow_run", { action: "completed", workflow_run: { conclusion: "failure" } }, { bots: [] }), null, "no ciBot, no CI jobs");
@@ -162,7 +164,7 @@ test("linear: signature and freshness, mention comments thread under the comment
   assert.deepEqual(issue("update", [{ id: "l1", name: "bot:alice" }], [])?.labels, ["bot:alice"]);
   assert.equal(issue("update", [{ id: "l1", name: "bot:alice" }], ["l1"]), null, "label already present");
   assert.equal(issue("update", [{ id: "l1", name: "bot:alice" }]), null, "update without label change");
-  assert.equal(linearMessage({ type: "Comment", action: "create", data: { body: "no mention", issueId: "i" } }, ["alice"]), null);
+  assert.equal(linearMessage({ type: "Comment", action: "create", data: { body: "no mention", issueId: "i" } }, ["alice"])?.followUpOnly, true);
 });
 
 test("webhook: bearer token, defaults, callback replies", async () => {

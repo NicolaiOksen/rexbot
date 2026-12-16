@@ -39,6 +39,12 @@ export function homeDir(): string {
   return expandHome(process.env.REXBOT_HOME || join(homedir(), ".rexbot"));
 }
 
+/** Daemon URL for local callers; agents and the CLI use loopback even when it listens on all interfaces. */
+export function loopbackUrl(host: string, port: number): string {
+  const h = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  return `http://${h.includes(":") ? `[${h}]` : h}:${port}`;
+}
+
 export function expandHome(p: string): string {
   return p === "~" || p.startsWith("~/") ? join(homedir(), p.slice(1)) : p;
 }

@@ -1,11 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { loadBots, loadConfig } from "./config.ts";
+import { loadBots, loadConfig, loopbackUrl } from "./config.ts";
 import { createConnector } from "./connectors/index.ts";
 import { createApi } from "./http.ts";
 import { Hub } from "./hub.ts";
-import { JobStore } from "./jobs.ts";
+import { ACTIVE, JobStore } from "./jobs.ts";
 import { type Rex, RexCli } from "./rex.ts";
 import type { Connector, HttpHandler } from "./types.ts";
 
@@ -20,7 +20,10 @@ export interface Daemon {
 export function adminToken(home: string): string {
   const path = join(home, "admin.token");
   if (!existsSync(path)) throw new Error(`${path} is missing; run \`rexbot init\``);
-  return readFileSync(path, "utf8").trim();
+  const token = readFileSync(path, "utf8").trim();
+  // An empty token would match a request with no Authorization header.
+  if (!token) throw new Error(`${path} is empty; delete it and run \`rexbot init\``);
+  return token;
 }
 
 /** Start the daemon: connectors, HTTP API, Rex event watching and the automation scheduler. */
@@ -36,8 +39,6 @@ export async function serve(home: string, opts: { rex?: Rex; port?: number; log?
   const hooks = new Map<string, HttpHandler>();
   const host = config.http.host;
   const port = opts.port ?? config.http.port;
-  // Agents call back on loopback even when the daemon listens on all interfaces.
-  const agentHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
   const hub = new Hub({ home, bots, rex: opts.rex ?? new RexCli(), store: new JobStore(home), connectors, connectorConfigs: config.connectors, rexbotBin: REXBOT_BIN, url: "", log });
 
   const server = createApi(hub, token, hooks);
@@ -46,7 +47,7 @@ export async function serve(home: string, opts: { rex?: Rex; port?: number; log?
   server.listen(port, host, () => listening.resolve());
   await listening.promise;
   const actual = (server.address() as AddressInfo).port;
-  hub.o.url = `http://${agentHost.includes(":") ? `[${agentHost}]` : agentHost}:${actual}`;
+  hub.o.url = loopbackUrl(host, actual);
 
   for (const [name, c] of connectors) {
     await c.start({
@@ -56,6 +57,10 @@ export async function serve(home: string, opts: { rex?: Rex; port?: number; log?
       log: (...a) => log(`[${name}]`, ...a),
       bots: () => [...hub.bots.keys()],
     });
+  }
+  // Active without a window: the daemon died mid-start. The sweep can't tell these from a start in progress.
+  for (const job of hub.store.list()) {
+    if (ACTIVE.has(job.state) && !job.rex) await hub.finish(job, "failed", "The daemon stopped before the job started.");
   }
   await hub.reconcile();
   hub.startScheduler();

@@ -21,11 +21,11 @@ export default function linear(config: ConnectorConfig): Connector {
         if (typeof p.webhookTimestamp === "number" && Math.abs(Date.now() - p.webhookTimestamp) > MAX_SKEW_MS) return { status: 401, body: { error: "stale delivery" } };
         const delivery = header(req, "linear-delivery");
         if (deliveries.has(delivery)) return { status: 200, body: { duplicate: true } };
-        deliveries.add(delivery);
         // Comments posted with the API key come back authored by its owner, who is usually allowed.
         if (p.type === "Comment" && ownComments.has(str(obj(p.data).id))) return { status: 200, body: { own: true } };
         const msg = toMessage(p, ctx.bots(), str(config.login) || undefined);
         const job = msg ? await ctx.emit(msg) : undefined;
+        deliveries.add(delivery);
         return { status: 202, body: { job: job ?? null } };
       });
     },
@@ -52,9 +52,9 @@ export function toMessage(p: Obj, bots: string[], login?: string): Message | nul
 
   if (p.type === "Comment" && p.action === "create") {
     const text = str(data.body);
-    if (![...bots, ...(login ? [login] : [])].some((n) => mentions(text, n))) return null;
     const issueId = str(data.issueId);
-    return { user, text, thread: issueId, replyTo: { issueId, parentId: str(data.parentId) || str(data.id) }, url: str(p.url) || undefined };
+    const msg: Message = { user, text, thread: issueId, replyTo: { issueId, parentId: str(data.parentId) || str(data.id) }, url: str(p.url) || undefined };
+    return [...bots, ...(login ? [login] : [])].some((n) => mentions(text, n)) ? msg : { ...msg, followUpOnly: true };
   }
 
   if (p.type === "Issue" && (p.action === "create" || p.action === "update")) {
