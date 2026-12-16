@@ -93,7 +93,8 @@ every bot).
 - `agent.preset`: `claude` or `codex` (argv `[preset, ...args, "--", "{prompt}"]`; `claude` also gets
   `--allowedTools=Bash(rexbot:*)` so callbacks never wait on a permission prompt; Claude's folder
   trust menu is inherited from a trusted parent, so `$REXBOT_HOME` is trusted once by hand), or
-  `agent.command`: any argv. Placeholders: `{prompt}`, `{promptFile}`, `{workdir}`,
+  `agent.command`: any non-empty argv whose program does not start with `-` or contain `=` (it
+  runs behind `env K=V`). Placeholders: `{prompt}`, `{promptFile}`, `{workdir}`,
   `{jobId}`, `{bot}`.
 - `repo`: each job gets `git worktree add -b rexbot/<bot>/<job>`. Worktrees whose jobs all
   finished, and whose agents have exited, over 7 days ago are removed (only if clean, checked hourly); the branch stays, and a follow-up

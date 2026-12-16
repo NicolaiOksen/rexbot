@@ -109,8 +109,13 @@ export function loadBot(dir: string): BotConfig {
   if (!BOT_NAME.test(name)) throw new Error(`bot folder "${name}" must be lowercase alphanumeric, - or _`);
   const raw = readJson(join(dir, "bot.json"));
   const agent = (raw.agent ?? { preset: "claude" }) as AgentConfig;
+  if (agent.command && !agent.command.length) throw new Error(`bot ${name}: agent "command" must not be empty`);
   if (!agent.command && agent.preset !== "claude" && agent.preset !== "codex") {
     throw new Error(`bot ${name}: agent needs "preset" (claude|codex) or "command"`);
+  }
+  // The job runs as `env K=V ... <command>`: env would read a leading `-x` as an option and `a=b` as an assignment.
+  if (agent.command && /^-|=/.test(agent.command[0])) {
+    throw new Error(`bot ${name}: agent command program "${agent.command[0]}" must not start with "-" or contain "="`);
   }
   const automations = (raw.automations ?? []) as Automation[];
   for (const a of automations) {

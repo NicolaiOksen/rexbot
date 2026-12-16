@@ -77,8 +77,9 @@ export class RexCli implements Rex {
   }
 
   async newWindow(o: NewWindow): Promise<RexWindow> {
-    const env = Object.entries(o.env).flatMap(([k, v]) => ["--env", `${k}=${v}`]);
-    const r = await this.json(["window", "new", o.label, "-s", o.session, "-c", o.cwd, "--keep-open", "--focus=false", ...env, "--", ...o.argv]);
+    // `rex window new` has no --env flag (Rex 2275), so the environment travels as an `env K=V` prefix.
+    const env = Object.entries(o.env).map(([k, v]) => `${k}=${v}`);
+    const r = await this.json(["window", "new", o.label, "-s", o.session, "-c", o.cwd, "--keep-open", "--focus=false", "--", "env", ...env, ...o.argv]);
     const blocks = Array.isArray(r.block_ids) ? r.block_ids : [];
     return { window: str(r.window_id), block: str(blocks[0]) };
   }
