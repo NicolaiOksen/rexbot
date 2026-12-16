@@ -263,6 +263,15 @@ test("repo bots run each job in its own git worktree", async () => {
   assert.ok(existsSync(job.workdir!), "a worktree claimed during the checks stays");
   hub.store.jobs.delete("claim");
   rex.process = process;
+  // The real `rex window close` error for a window a person already closed (Rex CLI, exit 3).
+  const other = (await hub.handle(msg("@alice other", { thread: "gone" })))!;
+  await rex.exit(other.rex!.block, 0);
+  rex.closeWindow = async (session, window) => {
+    if (window !== other.rex!.window) return closeWindow.call(rex, session, window);
+    throw new Error(`rex window close: Error: window target "${window}" not found`);
+  };
+  await hub.cleanWorktrees(later);
+  assert.equal(other.rex, undefined, "an already-closed window counts as closed");
   rex.closeWindow = closeWindow;
 
   await hub.cleanWorktrees(later);
