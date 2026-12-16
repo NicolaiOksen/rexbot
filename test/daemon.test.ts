@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { type Job, JobStore } from "../src/jobs.ts";
-import { REXBOT_BIN, serve } from "../src/server.ts";
+import { adminToken, REXBOT_BIN, serve } from "../src/server.ts";
 import { FakeRex } from "./fake-rex.ts";
 import { tempHome } from "./helpers.ts";
 
@@ -157,6 +157,12 @@ test("a job the daemon died while starting is failed on the next start", async (
   const d = await serve(home, { rex: new FakeRex(), port: 0, log: () => {} });
   assert.equal(d.hub.store.jobs.get(job.id)!.state, "failed");
   await d.stop();
+});
+
+test("an empty admin token is refused, so a request without auth cannot match it", () => {
+  const home = tempHome();
+  writeFileSync(join(home, "admin.token"), "\n");
+  assert.throws(() => adminToken(home), /is empty/);
 });
 
 test("init and bot new create a working home", async () => {

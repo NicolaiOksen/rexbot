@@ -112,7 +112,7 @@ test("github: signature check, mention comments, bot labels, review requests, fa
   assert.equal((await h.call(body, { "x-github-event": "issue_comment", "x-hub-signature-256": "sha256=bad" })).status, 401);
   assert.equal((await h.call(body, { "x-github-event": "issue_comment" })).status, 401);
   const ok = await h.call(body, { "x-github-event": "issue_comment", "x-hub-signature-256": `sha256=${sign("s3", body)}` });
-  assert.deepEqual(ok, { status: 202, body: { job: "job-1" } });
+  assert.deepEqual(ok, { status: 202, body: {} });
   assert.deepEqual(h.emitted[0].replyTo, { repo: "acme/web", number: "7" });
   assert.equal(h.emitted[0].thread, "acme/web#7");
   assert.equal(h.emitted[0].user.id, "octo");
@@ -131,6 +131,8 @@ test("github: signature check, mention comments, bot labels, review requests, fa
   assert.deepEqual(labeled.labels, ["bot:alice"]);
   assert.equal(labeled.text, "T\n\nB");
   assert.equal(githubMessage("issues", { action: "labeled", repository: { full_name: "a/b" }, issue: { number: 2 }, label: { name: "bug" } }, o), null);
+  const opened = { action: "opened", repository: { full_name: "a/b" }, issue: { number: 2, labels: [{ name: "bot:alice" }] }, sender: { login: "o" } };
+  assert.equal(githubMessage("issues", opened, o), null, "the labeled delivery that follows starts the job, once");
 
   const review = githubMessage("pull_request", { action: "review_requested", repository: { full_name: "a/b" }, pull_request: { number: 3, title: "Feat" }, requested_reviewer: { login: "RexBot" }, sender: { login: "o" } }, o)!;
   assert.match(review.text, /^Review pull request a\/b#3/);

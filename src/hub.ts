@@ -9,12 +9,12 @@ import { type Cron, cronMatches, parseCron } from "./cron.ts";
 import { ACTIVE, FINISHED, type Job, type JobState, JobStore } from "./jobs.ts";
 import type { Rex, RexBlockEvent, RexEventStream, RexProcess } from "./rex.ts";
 import type { Address, Connector, ConnectorConfig, Inbound } from "./types.ts";
-import { mentions } from "./connectors/util.ts";
+import { mentions, RecentIds } from "./connectors/util.ts";
 
 const git = promisify(execFile);
 const TAIL_LINES = 30;
 const TAIL_CHARS = 3000;
-const WORKTREE_TTL_MS = 7 * 24 * 3600_000;
+const DAY_MS = 24 * 3600_000;
 /** How far back the scheduler looks for slots missed while the daemon was down or the machine slept. */
 const CATCH_UP_MS = 5 * 3600_000;
 
@@ -47,6 +47,8 @@ export class Hub {
   removing = new Map<string, Promise<unknown>>();
   /** Jobs inside start(); resolves once each has a window or has failed. */
   starting = new Map<string, Promise<void>>();
+  /** `bot/connector:user` already told they are not on the allow list, so spam is not answered in kind. */
+  refused = new RecentIds();
   log: (...args: unknown[]) => void;
 
   constructor(o: HubOptions) {
@@ -77,7 +79,9 @@ export class Hub {
     }
     if (!this.authorized(bot, msg)) {
       this.log(`refused ${msg.connector}:${msg.user.id} for bot ${bot.name}`);
-      if (msg.replyTo) {
+      const key = `${bot.name}/${msg.connector}:${msg.user.id}`;
+      if (msg.replyTo && !this.refused.has(key)) {
+        this.refused.add(key);
         await this.postTo(msg.connector, msg.replyTo, `I only take requests from people my owner allows. Ask them to add \`${msg.connector}:${msg.user.id}\` to ${bot.name}'s allow list.`);
       }
       return;
@@ -137,6 +141,8 @@ export class Hub {
     if (newer && newer !== job) return this.followUp(newer, msg);
     if (job.rex && proc?.alive) {
       await this.o.rex.send(job.rex.session, job.rex.block, msg.text);
+      // Reconcile stops streams of sessions with no active job; this job is active again.
+      this.watch(job.rex.session);
       if (job.state !== "running") this.lastBlocked.delete(job.id);
       job.state = "running";
       this.store.event(job, "input", msg.text);
@@ -209,6 +215,8 @@ export class Hub {
       argv: agentArgv(bot.agent, { prompt, promptFile, workdir: job.workdir, jobId: job.id, bot: bot.name }),
       env: { REXBOT_URL: this.o.url, REXBOT_JOB: job.id, REXBOT_HOME: this.o.home, PATH: `${dirname(this.o.rexbotBin)}:${process.env.PATH ?? ""}` },
     });
+    // Canceled while the window was being created.
+    if (FINISHED.has(job.state)) return void (await this.o.rex.closeWindow(win.session, win.window).catch(() => {}));
     this.watch(win.session);
     job.rex = win;
     this.store.event(job, "started", `rex ${win.session} ${win.window}`);
@@ -399,6 +407,13 @@ export class Hub {
       } else this.watch(job.rex.session);
     }
     await this.pump();
+    // A closed session's stream would otherwise restart `rex events` forever.
+    const live = new Set(this.store.list().flatMap((j) => (ACTIVE.has(j.state) && j.rex ? [j.rex.session] : [])));
+    for (const [session, stream] of this.streams) {
+      if (live.has(session)) continue;
+      stream.stop();
+      this.streams.delete(session);
+    }
     // Hourly: a worktree that can't be removed (dirty) would otherwise log a failure every sweep.
     if (Date.now() - this.lastClean >= 3_600_000) {
       this.lastClean = Date.now();
@@ -406,8 +421,26 @@ export class Hub {
     }
   }
 
-  /** Remove worktrees whose jobs all finished over a week ago. The branch is kept, so a follow-up can restore it. */
+  /**
+   * For jobs finished over their bot's `cleanupDays` ago: close the window (an interactive agent idles at its prompt
+   * until then), and remove the worktree once all its jobs qualify. The branch is kept, so a follow-up can restore it.
+   */
   async cleanWorktrees(now = Date.now()): Promise<void> {
+    // From the `finished` event, not updatedAt: closing the window below and late Rex status events re-save the job.
+    const expired = (j: Job) =>
+      FINISHED.has(j.state) && now - Date.parse(j.events.findLast((e) => e.kind === "finished")?.at ?? j.updatedAt) >= (this.bots.get(j.bot)?.cleanupDays ?? 7) * DAY_MS;
+    for (const j of this.store.list()) {
+      if (!j.rex || !expired(j)) continue;
+      // Dropping `rex` records the close across restarts; a follow-up then starts a child job. Rex down: retry next sweep.
+      const closed = await this.o.rex.closeWindow(j.rex.session, j.rex.window).then(
+        () => true,
+        (e: Error) => /not found/.test(e.message) || void this.log(`close ${j.id}:`, e.message),
+      );
+      if (closed) {
+        j.rex = undefined;
+        this.store.save(j);
+      }
+    }
     const byDir = new Map<string, Job[]>();
     for (const j of this.store.jobs.values()) {
       if (j.workdir && j.branch) byDir.set(j.workdir, [...(byDir.get(j.workdir) ?? []), j]);
@@ -415,8 +448,8 @@ export class Hub {
     for (const [dir, jobs] of byDir) {
       const repo = this.bots.get(jobs[0].bot)?.repo;
       if (!repo || !existsSync(dir)) continue;
-      if (jobs.some((j) => !FINISHED.has(j.state) || now - Date.parse(j.updatedAt) < WORKTREE_TTL_MS)) continue;
-      // An exited-job's agent may still sit at its prompt: it would be left in a deleted cwd. Rex errors count as alive.
+      if (!jobs.every(expired)) continue;
+      // A window that failed to close leaves its agent in a deleted cwd. Rex errors count as alive.
       const alive = await Promise.all(jobs.map(async (j) => j.rex && (await this.o.rex.process(j.rex.session, j.rex.block).then((p) => p?.alive, () => true))));
       if (alive.some(Boolean)) continue;
       // A follow-up may have claimed the worktree during the awaits above.

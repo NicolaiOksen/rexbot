@@ -97,9 +97,12 @@ every bot).
   runs behind `env K=V`). Placeholders: `{prompt}`, `{promptFile}`, `{workdir}`,
   `{jobId}`, `{bot}`.
 - `repo`: each job gets `git worktree add -b rexbot/<bot>/<job>`. Worktrees whose jobs all
-  finished, and whose agents have exited, over 7 days ago are removed (only if clean, checked hourly); the branch stays, and a follow-up
+  finished over `cleanupDays` (default 7) days ago are removed (only if clean, checked hourly); the branch stays, and a follow-up
   restores the worktree from it. Without `repo`, jobs run
   in `workdir` (default: the bot folder).
+- `cleanupDays`: after this many days a finished job's Rex window is closed (an interactive agent
+  waits at its prompt for follow-ups until then), and its worktree removed.
+- `allow` and `postTo` must be lists of strings.
 - Schedules are 5-field cron (`* , - /`), local time.
 
 ## Message flow

@@ -26,9 +26,10 @@ export default function linear(config: ConnectorConfig): Connector {
         // Comments posted with the API key come back authored by its owner, who is usually allowed.
         if (p.type === "Comment" && (ownComments.has(str(obj(p.data).id)) || ownBodies.has(str(obj(p.data).body).trim()))) return { status: 200, body: { own: true } };
         const msg = toMessage(p, ctx.bots(), str(config.login) || undefined);
-        const job = msg ? await ctx.emit(msg) : undefined;
         deliveries.add(delivery);
-        return { status: 202, body: { job: job ?? null } };
+        // Linear fails a delivery that takes over 5 s, and starting a job can.
+        if (msg) void ctx.emit(msg).catch((e) => ctx.log("emit:", e));
+        return { status: 202, body: {} };
       });
     },
     async post(address, text) {

@@ -26,6 +26,8 @@ export interface BotConfig {
   /** Connectors this bot's jobs may `rexbot post` to, beyond their own thread. */
   postTo: string[];
   maxConcurrent: number;
+  /** Days after a job finishes before its window is closed and its worktree removed. */
+  cleanupDays: number;
   automations: Automation[];
 }
 
@@ -117,6 +119,14 @@ export function loadBot(dir: string): BotConfig {
   if (agent.command && /^-|=/.test(agent.command[0])) {
     throw new Error(`bot ${name}: agent command program "${agent.command[0]}" must not start with "-" or contain "="`);
   }
+  // A string here would be spread into characters, and "*" would admit everyone.
+  const strings = (key: string): string[] => {
+    const v = raw[key] ?? [];
+    if (!Array.isArray(v) || v.some((s) => typeof s !== "string")) throw new Error(`bot ${name}: "${key}" must be a list of strings`);
+    return v;
+  };
+  const cleanupDays = raw.cleanupDays ?? 7;
+  if (typeof cleanupDays !== "number" || !(cleanupDays > 0)) throw new Error(`bot ${name}: "cleanupDays" must be a positive number`);
   const automations = (raw.automations ?? []) as Automation[];
   for (const a of automations) {
     if (!a.name || !a.schedule || !a.prompt) throw new Error(`bot ${name}: automation needs name, schedule, prompt`);
@@ -127,9 +137,10 @@ export function loadBot(dir: string): BotConfig {
     agent,
     repo: typeof raw.repo === "string" ? resolve(dir, expandHome(raw.repo)) : undefined,
     workdir: typeof raw.workdir === "string" ? resolve(dir, expandHome(raw.workdir)) : undefined,
-    allow: (raw.allow ?? []) as string[],
-    postTo: (raw.postTo ?? []) as string[],
+    allow: strings("allow"),
+    postTo: strings("postTo"),
     maxConcurrent: typeof raw.maxConcurrent === "number" ? raw.maxConcurrent : 2,
+    cleanupDays,
     automations,
   };
 }
