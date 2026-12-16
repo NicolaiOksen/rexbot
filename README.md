@@ -58,6 +58,7 @@ that report status through OSC 7501 (blocked, done, error) are tracked too: a bl
   "allow": ["slack:U024BE7LH", "github:octocat", "linear:*"],
   "postTo": ["slack"],
   "maxConcurrent": 2,
+  "cleanupDays": 7,
   "automations": [
     { "name": "digest", "schedule": "0 9 * * 1-5", "prompt": "Summarize yesterday's merged PRs.",
       "reportTo": { "connector": "slack", "address": { "channel": "C0123" } } }

@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { parseEvent, RexCli } from "../src/rex.ts";
 
 test("parseEvent unwraps block events and closes, ignores the rest", () => {
@@ -38,6 +39,13 @@ esac
   assert.deepEqual(await rex.process("s", "exited"), { alive: false, exitCode: 3 });
   assert.equal(await rex.process("s", "gone"), null);
   await assert.rejects(rex.process("s", "down"), /connection refused/);
+});
+
+test("RexCli.events retries a rex binary that cannot be spawned instead of crashing", async () => {
+  const stream = new RexCli(join(tmpdir(), "rexbot-no-such-rex")).events("s", () => {});
+  // Real time: the spawn failure and its 500 ms retry come from the OS; an unhandled `error` would crash the runner here.
+  await sleep(700);
+  stream.stop();
 });
 
 function fakeRex(sessions: string) {

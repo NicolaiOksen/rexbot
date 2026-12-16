@@ -26,6 +26,8 @@ test("refuses unlisted users once with the identity to add, and admits allowed o
   assert.equal(await hub.handle(msg("@alice go", { trusted: false })), undefined);
   assert.match(chat.texts()[0], /`chat:u1`/);
   assert.equal(rex.windows.length, 0);
+  await hub.handle(msg("@alice go again", { trusted: false, thread: "t3" }));
+  assert.equal(chat.texts().length, 1, "refused once per user, not per message");
   const job = await hub.handle(msg("@alice go", { trusted: false, user: { id: "u2" }, thread: "t2" }));
   assert.equal(job?.state, "running");
   const { hub: wild } = makeHub({ alice: {} }, { chat: { type: "test", allow: ["chat:*"] } });
@@ -202,6 +204,20 @@ test("cancel closes the window; a person closing the window cancels", async () =
   assert.equal(b.state, "canceled");
 });
 
+test("canceling a job while its window is being created closes the window", async () => {
+  const { hub, rex, chat } = makeHub();
+  const newWindow = rex.newWindow.bind(rex);
+  rex.newWindow = async (o) => {
+    await hub.cancel(hub.store.list()[0]);
+    return newWindow(o);
+  };
+  const job = (await hub.handle(msg("@alice go")))!;
+  assert.equal(job.state, "canceled");
+  assert.deepEqual(rex.closed, ["w1"]);
+  assert.equal(job.rex, undefined);
+  assert.deepEqual(chat.texts(), ["Canceled."], "no \"On it\" for a canceled job");
+});
+
 test("start failure fails the job and reports it", async () => {
   const { hub, rex, chat } = makeHub();
   rex.newWindow = async () => {
@@ -219,15 +235,22 @@ test("repo bots run each job in its own git worktree", async () => {
   writeFileSync(join(repo, "README.md"), "hi");
   git("add", ".");
   git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
-  const { hub, rex } = makeHub({ alice: { repo } });
+  const { hub, rex } = makeHub({ alice: { repo, cleanupDays: 2 } });
   const job = (await hub.handle(msg("@alice go")))!;
   assert.equal(job.branch, `rexbot/alice/${job.id}`);
   assert.ok(existsSync(join(job.workdir!, "README.md")));
   assert.equal(rex.windows[0].cwd, job.workdir);
 
-  const later = Date.now() + 8 * 24 * 3600_000;
+  const later = Date.now() + 3 * 24 * 3600_000;
   await hub.finish(job, "done", "ok");
+  await hub.cleanWorktrees(Date.now() + 24 * 3600_000);
+  assert.deepEqual(rex.closed, [], "nothing closes before cleanupDays");
+  const closeWindow = rex.closeWindow;
+  rex.closeWindow = async () => {
+    throw new Error("rex: connection refused");
+  };
   await hub.cleanWorktrees(later);
+  assert.ok(job.rex, "a failed close is retried on the next sweep");
   assert.ok(existsSync(job.workdir!), "a worktree whose agent is still alive stays");
 
   const process = rex.process;
@@ -240,9 +263,20 @@ test("repo bots run each job in its own git worktree", async () => {
   assert.ok(existsSync(job.workdir!), "a worktree claimed during the checks stays");
   hub.store.jobs.delete("claim");
   rex.process = process;
-
-  await rex.exit(job.rex!.block, 0);
+  // The real `rex window close` error for a window a person already closed (Rex CLI, exit 3).
+  const other = (await hub.handle(msg("@alice other", { thread: "gone" })))!;
+  await rex.exit(other.rex!.block, 0);
+  rex.closeWindow = async (session, window) => {
+    if (window !== other.rex!.window) return closeWindow.call(rex, session, window);
+    throw new Error(`rex window close: Error: window target "${window}" not found`);
+  };
   await hub.cleanWorktrees(later);
+  assert.equal(other.rex, undefined, "an already-closed window counts as closed");
+  rex.closeWindow = closeWindow;
+
+  await hub.cleanWorktrees(later);
+  assert.deepEqual(rex.closed, ["w1"], "the idle agent's window is closed after cleanupDays");
+  assert.equal(new JobStore(hub.o.home).jobs.get(job.id)?.rex, undefined, "the close survives a restart");
   assert.ok(!existsSync(job.workdir!), "old finished worktree removed");
   const next = (await hub.handle(msg("again")))!;
   assert.equal(next.workdir, job.workdir);
@@ -291,6 +325,47 @@ test("reconcile cleans worktrees at most hourly", async () => {
   await hub.reconcile();
   await hub.reconcile();
   assert.equal(cleans, 1);
+});
+
+test("reconcile keeps watching a finished job's open window and stops once it closes", async () => {
+  const { hub, rex } = makeHub();
+  const job = (await hub.handle(msg("@alice go")))!;
+  await hub.reconcile();
+  assert.equal(rex.listeners.size, 1);
+  await rex.exit(job.rex!.block, 0);
+  // A restarted daemon has no streams yet.
+  rex.listeners.clear();
+  hub.streams.clear();
+  await hub.reconcile();
+  assert.equal(rex.listeners.size, 1, "a person may still work in the finished job's window");
+  await rex.emit(job.rex!.block, "closed", {});
+  assert.equal(job.rex, undefined);
+  await hub.reconcile();
+  assert.equal(rex.listeners.size, 0);
+});
+
+test("reconcile stops watching a finished job whose window vanished while the daemon was down", async () => {
+  const { hub, rex } = makeHub();
+  const job = (await hub.handle(msg("@alice go")))!;
+  await rex.exit(job.rex!.block, 0);
+  rex.procs.delete(job.rex!.block);
+  await hub.reconcile();
+  assert.equal(job.rex, undefined);
+  assert.equal(job.state, "done");
+  assert.equal(rex.listeners.size, 0);
+});
+
+test("a person working in a finished job's window keeps it open past cleanupDays", async () => {
+  const { hub, rex } = makeHub({ alice: { cleanupDays: 2 } });
+  const job = (await hub.handle(msg("@alice go")))!;
+  await hub.finish(job, "done", "ok");
+  const finished = job.events.find((e) => e.kind === "finished")!;
+  finished.at = new Date(Date.now() - 3 * 24 * 3600_000).toISOString();
+  await rex.status(job.rex!.block, "working");
+  await hub.cleanWorktrees();
+  assert.deepEqual(rex.closed, [], "recent activity after the job finished keeps the window");
+  await hub.cleanWorktrees(Date.now() + 3 * 24 * 3600_000);
+  assert.deepEqual(rex.closed, ["w1"]);
 });
 
 test("a Rex error neither cancels a job nor starts a second agent on follow-up", async () => {
@@ -392,4 +467,11 @@ test("loadBots rejects agent commands the `env` prefix would misread", () => {
   for (const command of [[], ["-x", "a"], ["/opt/x=y/agent"]]) {
     assert.throws(() => loadBots(tempHome({ alice: { agent: { command } } })), /agent/);
   }
+});
+
+test("loadBots rejects allow/postTo that are not lists and a bad cleanupDays", () => {
+  assert.throws(() => loadBots(tempHome({ alice: { allow: "github:*" } })), /"allow" must be a list/);
+  assert.throws(() => loadBots(tempHome({ alice: { postTo: "slack-ops" } })), /"postTo" must be a list/);
+  assert.throws(() => loadBots(tempHome({ alice: { cleanupDays: 0 } })), /cleanupDays/);
+  assert.equal(loadBots(tempHome())[0].cleanupDays, 7);
 });

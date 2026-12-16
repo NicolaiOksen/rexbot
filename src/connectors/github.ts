@@ -35,10 +35,10 @@ export default function github(config: ConnectorConfig): Connector {
         const comment = obj(payload.comment);
         if (ownComments.has(str(comment.id)) || ownBodies.has(str(comment.body).trim())) return { status: 200, body: { own: true } };
         const msg = toMessage(event, payload, { login: str(config.login) || undefined, ciBot: str(config.ciBot) || undefined, bots: ctx.bots() });
-        const job = msg ? await ctx.emit(msg) : undefined;
-        // Only after emit succeeds, so GitHub's redelivery of a failed attempt is not dropped.
         deliveries.add(delivery);
-        return { status: 202, body: { job: job ?? null } };
+        // Starting a job can outlast GitHub's 10 s delivery timeout, so answer before it does.
+        if (msg) void ctx.emit(msg).catch((e) => ctx.log("emit:", e));
+        return { status: 202, body: {} };
       });
     },
     async post(address, text) {
@@ -76,17 +76,17 @@ export function toMessage(event: string, p: Obj, o: GithubOptions): Message | nu
     return addressed(text, o) ? msg : { ...msg, followUpOnly: true };
   }
 
-  if (event === "issues" && (action === "labeled" || action === "opened")) {
+  // Not `opened`: an issue created with labels also gets a `labeled` delivery per label.
+  if (event === "issues" && action === "labeled") {
     const issue = obj(p.issue);
-    const labels = action === "labeled" ? [str(obj(p.label).name)] : (Array.isArray(issue.labels) ? issue.labels : []).map((l) => str(obj(l).name));
-    const botLabels = labels.filter((l) => /^bot:/i.test(l));
-    if (!botLabels.length) return null;
+    const label = str(obj(p.label).name);
+    if (!/^bot:/i.test(label)) return null;
     return {
       user: { id: str(sender.login) },
       text: `${str(issue.title)}\n\n${str(issue.body)}`.trim(),
       thread: thread(issue.number),
       replyTo: { repo, number: str(issue.number) },
-      labels: botLabels,
+      labels: [label],
       title: `${repo}#${str(issue.number)} ${str(issue.title)}`,
       url: str(issue.html_url),
     };
