@@ -442,11 +442,14 @@ export class Hub {
   }
 
   startScheduler(): void {
-    let last = 0;
+    // The last tick survives restarts, so only slots missed while the daemon was down count, not ones a config edit made new.
+    const lastFile = join(this.o.home, "last-tick");
+    let last = existsSync(lastFile) ? Number(readFileSync(lastFile, "utf8")) || 0 : 0;
     const tick = () => {
       const now = new Date();
       this.runDue(new Date(Math.max(last, now.getTime() - CATCH_UP_MS)), now);
       last = now.getTime();
+      writeFileSync(lastFile, String(last));
       this.timer = setTimeout(tick, 60_000 - (Date.now() % 60_000) + 50);
     };
     tick();

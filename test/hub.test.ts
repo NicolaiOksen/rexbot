@@ -357,6 +357,22 @@ test("the scheduler runs a missed slot once, late, and only the latest one", asy
   assert.equal(fresh.store.list().length, 0);
 });
 
+test("the scheduler only catches up slots missed since the last saved tick", () => {
+  const every = { alice: { automations: [{ name: "now", schedule: "* * * * *", prompt: "Ping" }] } };
+  // Config edited and daemon restarted right after a tick: the new automation's current slot has nothing missed before it.
+  const edited = makeHub(every);
+  writeFileSync(join(edited.home, "last-tick"), String(Date.now()));
+  edited.hub.startScheduler();
+  edited.hub.stop();
+  assert.equal(edited.hub.store.list().length, 0);
+  // No saved tick (first start): the window is the 5h catch-up.
+  const first = makeHub(every);
+  first.hub.startScheduler();
+  first.hub.stop();
+  assert.equal(first.hub.store.list().length, 1);
+  assert.ok(Number(readFileSync(join(first.home, "last-tick"), "utf8")) > 0);
+});
+
 test("loadBots rejects agent commands the `env` prefix would misread", () => {
   for (const command of [[], ["-x", "a"], ["/opt/x=y/agent"]]) {
     assert.throws(() => loadBots(tempHome({ alice: { agent: { command } } })), /agent/);
