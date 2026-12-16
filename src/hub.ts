@@ -15,6 +15,8 @@ const git = promisify(execFile);
 const TAIL_LINES = 30;
 const TAIL_CHARS = 3000;
 const WORKTREE_TTL_MS = 7 * 24 * 3600_000;
+/** How far back the scheduler looks for slots missed while the daemon was down or the machine slept. */
+const CATCH_UP_MS = 5 * 3600_000;
 
 export interface HubOptions {
   home: string;
@@ -211,7 +213,10 @@ export class Hub {
     });
     job.rex = { session, ...win };
     this.store.event(job, "started", `rex ${session} ${win.window}`);
-    await this.post(job, `On it. Job \`${job.id}\` is running in Rex session \`rexbot:${bot.name}\`. Reply here to add context.`);
+    // A schedule's address is a channel, not a person waiting on an acknowledgement.
+    if (!job.source.thread.startsWith("schedule:")) {
+      await this.post(job, `On it. Job \`${job.id}\` is running in Rex session \`rexbot:${bot.name}\`. Reply here to add context.`);
+    }
   }
 
   /** Text of a finished job and its replies, given to a follow-up job. */
@@ -360,13 +365,12 @@ export class Hub {
   // ---- lifecycle -------------------------------------------------------------
 
   async runAutomation(bot: BotConfig, a: Automation, at = new Date()): Promise<Job> {
-    const minute = at.toISOString().slice(0, 16);
     const job = this.store.create({
       bot: bot.name,
       prompt: a.prompt,
       source: {
         connector: a.reportTo?.connector ?? "schedule",
-        thread: `schedule:${bot.name}:${a.name}:${minute}`,
+        thread: slotThread(bot, a, at),
         replyTo: a.reportTo?.address ?? null,
         user: { id: "schedule", name: `automation ${a.name}` },
         title: a.name,
@@ -425,15 +429,28 @@ export class Hub {
     }
   }
 
+  /** Start each automation's latest slot in (since, now] that has no job yet, so one missed while the daemon was down or asleep runs late, once. */
+  runDue(since: Date, now: Date): void {
+    const ran = new Set(this.store.list().map((j) => j.source.thread));
+    for (const { bot, automation, cron } of this.crons) {
+      for (let t = now.getTime() - (now.getTime() % 60_000); t > since.getTime(); t -= 60_000) {
+        const at = new Date(t);
+        if (!cronMatches(cron, at)) continue;
+        if (!ran.has(slotThread(bot, automation, at))) void this.runAutomation(bot, automation, at).catch((e) => this.log(`automation ${automation.name}:`, e));
+        break;
+      }
+    }
+  }
+
   startScheduler(): void {
+    let last = 0;
     const tick = () => {
       const now = new Date();
-      for (const { bot, automation, cron } of this.crons) {
-        if (cronMatches(cron, now)) void this.runAutomation(bot, automation, now).catch((e) => this.log(`automation ${automation.name}:`, e));
-      }
+      this.runDue(new Date(Math.max(last, now.getTime() - CATCH_UP_MS)), now);
+      last = now.getTime();
       this.timer = setTimeout(tick, 60_000 - (Date.now() % 60_000) + 50);
     };
-    this.timer = setTimeout(tick, 60_000 - (Date.now() % 60_000) + 50);
+    tick();
     // Rex events missed while `rex events` restarts would leave jobs running forever.
     this.sweeper = setInterval(() => void this.reconcile().catch((e) => this.log("reconcile:", e)), 30_000);
   }
@@ -444,4 +461,9 @@ export class Hub {
     for (const s of this.streams.values()) s.stop();
     for (const w of this.answerWaiters.values()) w();
   }
+}
+
+/** The thread id of one scheduled run; also how the scheduler knows a slot already ran. */
+function slotThread(bot: BotConfig, a: Automation, at: Date): string {
+  return `schedule:${bot.name}:${a.name}:${at.toISOString().slice(0, 16)}`;
 }
