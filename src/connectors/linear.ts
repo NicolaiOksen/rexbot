@@ -13,6 +13,8 @@ export default function linear(config: ConnectorConfig): Connector {
   const apiUrl = str(config.apiUrl) || "https://api.linear.app/graphql";
   const deliveries = new RecentIds();
   const ownComments = new RecentIds();
+  // Bodies are recorded before posting: the webhook can beat the API response that carries the id.
+  const ownBodies = new RecentIds();
   return {
     async start(ctx) {
       ctx.route(async (req) => {
@@ -22,7 +24,7 @@ export default function linear(config: ConnectorConfig): Connector {
         const delivery = header(req, "linear-delivery");
         if (deliveries.has(delivery)) return { status: 200, body: { duplicate: true } };
         // Comments posted with the API key come back authored by its owner, who is usually allowed.
-        if (p.type === "Comment" && ownComments.has(str(obj(p.data).id))) return { status: 200, body: { own: true } };
+        if (p.type === "Comment" && (ownComments.has(str(obj(p.data).id)) || ownBodies.has(str(obj(p.data).body).trim()))) return { status: 200, body: { own: true } };
         const msg = toMessage(p, ctx.bots(), str(config.login) || undefined);
         const job = msg ? await ctx.emit(msg) : undefined;
         deliveries.add(delivery);
@@ -30,6 +32,7 @@ export default function linear(config: ConnectorConfig): Connector {
       });
     },
     async post(address, text) {
+      ownBodies.add(text.trim());
       const r = await postJson(
         apiUrl,
         {

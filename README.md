@@ -92,9 +92,9 @@ preset adds `--allowedTools=Bash(rexbot:*)` so callbacks never stop at a permiss
 
 | Type | Starts jobs on | Replies with |
 | --- | --- | --- |
-| `slack` | Mentions and DMs over Socket Mode (no open port); thread replies continue the job | Thread message |
-| `github` | Comments mentioning a bot or `login`, `bot:<name>` labels, review requests to `login`, failed workflow runs (`ciBot`) | Issue / PR comment |
-| `linear` | Comments mentioning a bot, newly added `bot:<name>` labels | Threaded comment |
+| `slack` | Mentions and DMs over Socket Mode (no open port); unmentioned thread replies steer the thread's unfinished job | Thread message |
+| `github` | Comments mentioning a bot or `login`, `bot:<name>` labels, review requests to `login`, failed workflow runs (`ciBot`); unmentioned comments steer the thread's unfinished job | Issue / PR comment |
+| `linear` | Comments mentioning a bot, newly added `bot:<name>` labels; unmentioned comments steer the thread's unfinished job | Threaded comment |
 | `webhook` | `POST /hooks/<name>` with `Authorization: Bearer <token>` and `{text, bot?, thread?, user?, callbackUrl?}` | `POST {thread, text}` to `callbackUrl` |
 
 Webhook-based connectors receive at `http://<host>:<port>/hooks/<connector name>`; expose the port

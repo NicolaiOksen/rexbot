@@ -58,9 +58,9 @@ export async function serve(home: string, opts: { rex?: Rex; port?: number; log?
       bots: () => [...hub.bots.keys()],
     });
   }
-  // Active without a window: the daemon died mid-start. The sweep can't tell these from a start in progress.
+  // Active without a window and not inside start(): the daemon died mid-start.
   for (const job of hub.store.list()) {
-    if (ACTIVE.has(job.state) && !job.rex) await hub.finish(job, "failed", "The daemon stopped before the job started.");
+    if (ACTIVE.has(job.state) && !job.rex && !hub.starting.has(job.id)) await hub.finish(job, "failed", "The daemon stopped before the job started.");
   }
   await hub.reconcile();
   hub.startScheduler();

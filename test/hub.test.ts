@@ -152,6 +152,15 @@ test("followUpOnly messages never start a job", async () => {
   assert.equal(hub.store.list().length, 0);
 });
 
+test("followUpOnly never revives a finished job", async () => {
+  const { hub, rex } = makeHub();
+  await hub.handle(msg("@alice migrate"));
+  await rex.exit("b1", 0);
+  assert.equal(await hub.handle(msg("thanks, merged", { followUpOnly: true })), undefined);
+  assert.equal(hub.store.list().length, 1);
+  assert.equal(rex.windows.length, 1);
+});
+
 test("maxConcurrent queues jobs; queued jobs collect follow-ups and start when a slot frees", async () => {
   const { hub, rex } = makeHub({ alice: { maxConcurrent: 1 } });
   const a = (await hub.handle(msg("@alice one", { thread: "a" })))!;

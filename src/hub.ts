@@ -64,7 +64,8 @@ export class Hub {
     const existing = this.store.forThread(msg.connector, msg.thread);
     if (existing) {
       const bot = this.bots.get(existing.bot);
-      if (bot && this.authorized(bot, msg)) return this.followUp(existing, msg);
+      // A follow-up-only message never revives a finished job: no child job, no typing into a lingering agent.
+      if (bot && this.authorized(bot, msg) && !(msg.followUpOnly && FINISHED.has(existing.state))) return this.followUp(existing, msg);
     }
     if (msg.followUpOnly) return;
     const bot = this.resolveBot(msg);
