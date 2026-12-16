@@ -43,6 +43,8 @@ export class Hub {
   lastClean = 0;
   /** Worktrees being removed by cleanWorktrees; start() waits so it never opens an agent in one. */
   removing = new Map<string, Promise<unknown>>();
+  /** Jobs inside start(); resolves once each has a window or has failed. */
+  starting = new Map<string, Promise<void>>();
   log: (...args: unknown[]) => void;
 
   constructor(o: HubOptions) {
@@ -62,7 +64,8 @@ export class Hub {
     const existing = this.store.forThread(msg.connector, msg.thread);
     if (existing) {
       const bot = this.bots.get(existing.bot);
-      if (bot && this.authorized(bot, msg)) return this.followUp(existing, msg);
+      // A follow-up-only message never revives a finished job: no child job, no typing into a lingering agent.
+      if (bot && this.authorized(bot, msg) && !(msg.followUpOnly && FINISHED.has(existing.state))) return this.followUp(existing, msg);
     }
     if (msg.followUpOnly) return;
     const bot = this.resolveBot(msg);
@@ -101,7 +104,7 @@ export class Hub {
   }
 
   authorized(bot: BotConfig, msg: Inbound): boolean {
-    if (msg.trusted || msg.connector === "cli") return true;
+    if (msg.trusted) return true;
     const cfg = this.o.connectorConfigs[msg.connector] ?? {};
     if (cfg.trusted === true) return true;
     const allow = [...bot.allow, ...(Array.isArray(cfg.allow) ? (cfg.allow as string[]) : [])];
@@ -121,7 +124,15 @@ export class Hub {
       this.store.event(job, "input", msg.text);
       return job;
     }
+    const starting = this.starting.get(job.id);
+    if (starting) {
+      await starting;
+      return this.followUp(job, msg);
+    }
     const proc = job.rex ? await this.o.rex.process(job.rex.session, job.rex.block) : null;
+    // Another follow-up may have started a child job during the await; send this one there instead.
+    const newer = this.store.forThread(msg.connector, msg.thread);
+    if (newer && newer !== job) return this.followUp(newer, msg);
     if (job.rex && proc?.alive) {
       await this.o.rex.send(job.rex.session, job.rex.block, msg.text);
       if (job.state !== "running") this.lastBlocked.delete(job.id);
@@ -129,6 +140,7 @@ export class Hub {
       this.store.event(job, "input", msg.text);
       return job;
     }
+    if (msg.followUpOnly) return job; // the job ended while this message waited: never start a child for it
     const next = this.store.create({
       bot: job.bot,
       prompt: msg.text,
@@ -153,11 +165,16 @@ export class Hub {
       if (active >= bot.maxConcurrent) continue;
       job.state = "running";
       this.store.save(job);
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.starting.set(job.id, promise);
       try {
         await this.start(bot, job);
       } catch (e) {
         this.store.event(job, "error", (e as Error).message);
         await this.finish(job, "failed", `Could not start: ${(e as Error).message}`);
+      } finally {
+        this.starting.delete(job.id);
+        resolve();
       }
     }
   }
@@ -201,7 +218,13 @@ export class Hub {
   history(id: string): string {
     const lines: string[] = [];
     for (let j = this.store.jobs.get(id); j; j = j.parent ? this.store.jobs.get(j.parent) : undefined) {
-      const replies = j.events.filter((e) => e.kind === "reply" || e.kind === "finished").map((e) => `  - ${e.text}`);
+      // Input before `started` is already part of j.prompt.
+      const started = j.events.findIndex((e) => e.kind === "started");
+      const replies = j.events.flatMap((e, i) => {
+        if (e.kind === "reply" || e.kind === "finished") return [`  - ${e.text}`];
+        if (e.kind === "answer" || (e.kind === "input" && started >= 0 && i > started)) return [`  - Person: ${e.text}`];
+        return [];
+      });
       lines.unshift(`- Request: ${j.prompt}`, ...replies);
     }
     return lines.join("\n");
@@ -217,7 +240,8 @@ export class Hub {
     if (e.name === "program_status_changed" && e.payload.id === "") {
       const record = (e.payload.record ?? {}) as { state?: string; msg?: string };
       const msg = record.msg ?? "";
-      this.store.event(job, "status", `${record.state}${msg ? `: ${msg}` : ""}`);
+      const status = `${record.state}${msg ? `: ${msg}` : ""}`;
+      if (job.events.findLast((ev) => ev.kind === "status")?.text !== status) this.store.event(job, "status", status);
       if (record.state === "blocked" && !FINISHED.has(job.state)) {
         job.state = "needs_you";
         this.store.save(job);

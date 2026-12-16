@@ -188,7 +188,7 @@ Callbacks other than `done` are refused (409) once the job is finished.
 | Route | Auth | Purpose |
 | --- | --- | --- |
 | `POST /hooks/<connector>` | Connector-specific (HMAC / token) | Inbound webhooks |
-| `GET /api/jobs`, `GET /api/jobs/<id>`, `POST /api/messages`, `POST /api/jobs/<id>/cancel` | admin token | Operator CLI |
+| `GET /api/jobs` (active jobs, no event logs; `?all=1` includes finished ones), `GET /api/jobs/<id>`, `POST /api/messages`, `POST /api/jobs/<id>/cancel` | admin token | Operator CLI |
 | `POST /api/jobs/<id>/{reply,ask,done,post}`, `GET /api/jobs/<id>/asks/<ask>` | job token | Agent callbacks |
 
 ## Connector interface
@@ -206,8 +206,8 @@ interface Connector {
 | Type | Inbound | Outbound |
 | --- | --- | --- |
 | `slack` | Socket Mode: `app_mention`, DMs; thread = channel + thread ts | `chat.postMessage` in thread |
-| `github` | Webhook (HMAC `X-Hub-Signature-256`): issue/PR comments mentioning the bot, `bot:<name>` labels, review requests to `login`, failed workflow runs (`ciBot`) | Issue/PR comment |
-| `linear` | Webhook (HMAC `Linear-Signature`): comments mentioning the bot, `bot:<name>` labels | `commentCreate` |
+| `github` | Webhook (HMAC `X-Hub-Signature-256`): issue/PR comments mentioning the bot (unmentioned ones steer the thread's unfinished job), `bot:<name>` labels, review requests to `login`, failed workflow runs (`ciBot`) | Issue/PR comment |
+| `linear` | Webhook (HMAC `Linear-Signature`): comments mentioning the bot (unmentioned ones steer the thread's unfinished job), `bot:<name>` labels | `commentCreate` |
 | `webhook` | `POST /hooks/<name>` `{text, bot?, user?, thread?, callbackUrl?}` with `Authorization: Bearer` | POST `{thread, text}` to `callbackUrl` |
 | `exec` | JSON lines on the program's stdout | JSON lines on its stdin |
 | `module` | The module's own `start` | The module's own `post` |

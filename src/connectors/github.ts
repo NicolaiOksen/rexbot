@@ -20,6 +20,8 @@ export default function github(config: ConnectorConfig): Connector {
   const apiUrl = str(config.apiUrl) || "https://api.github.com";
   const deliveries = new RecentIds();
   const ownComments = new RecentIds();
+  // Bodies are recorded before posting: the webhook can beat the API response that carries the id.
+  const ownBodies = new RecentIds();
   return {
     async start(ctx) {
       ctx.route(async (req) => {
@@ -30,7 +32,8 @@ export default function github(config: ConnectorConfig): Connector {
         if (deliveries.has(delivery)) return { status: 200, body: { duplicate: true } };
         const payload = obj(JSON.parse(req.body.toString("utf8")));
         // Our own comments come back as webhooks; with a personal token they look like the owner's.
-        if (ownComments.has(str(obj(payload.comment).id))) return { status: 200, body: { own: true } };
+        const comment = obj(payload.comment);
+        if (ownComments.has(str(comment.id)) || ownBodies.has(str(comment.body).trim())) return { status: 200, body: { own: true } };
         const msg = toMessage(event, payload, { login: str(config.login) || undefined, ciBot: str(config.ciBot) || undefined, bots: ctx.bots() });
         const job = msg ? await ctx.emit(msg) : undefined;
         // Only after emit succeeds, so GitHub's redelivery of a failed attempt is not dropped.
@@ -39,6 +42,7 @@ export default function github(config: ConnectorConfig): Connector {
       });
     },
     async post(address, text) {
+      ownBodies.add(text.trim());
       const r = await postJson(`${apiUrl}/repos/${str(address.repo)}/issues/${str(address.number)}/comments`, { body: text }, {
         authorization: `Bearer ${token}`,
         accept: "application/vnd.github+json",
@@ -49,9 +53,9 @@ export default function github(config: ConnectorConfig): Connector {
   };
 }
 
-function addressed(text: string, o: GithubOptions, labels: string[] = []): boolean {
+function addressed(text: string, o: GithubOptions): boolean {
   const names = o.login ? [o.login, ...o.bots] : o.bots;
-  return names.some((n) => mentions(text, n)) || labels.some((l) => /^bot:/i.test(l));
+  return names.some((n) => mentions(text, n));
 }
 
 /** Map a GitHub webhook delivery to a message, or null when it does not address a bot. */
@@ -67,8 +71,9 @@ export function toMessage(event: string, p: Obj, o: GithubOptions): Message | nu
     if (author.type === "Bot" || (o.login && str(author.login).toLowerCase() === o.login.toLowerCase())) return null;
     const item = obj(event === "issue_comment" ? p.issue : p.pull_request);
     const text = str(comment.body);
-    if (!addressed(text, o)) return null;
-    return { user: { id: str(author.login) }, text, thread: thread(item.number), replyTo: { repo, number: str(item.number) }, title: `${repo}#${str(item.number)} ${str(item.title)}`, url: str(comment.html_url) };
+    const msg: Message = { user: { id: str(author.login) }, text, thread: thread(item.number), replyTo: { repo, number: str(item.number) }, title: `${repo}#${str(item.number)} ${str(item.title)}`, url: str(comment.html_url) };
+    // Without a mention a comment can still answer or steer the thread's job, but never starts one.
+    return addressed(text, o) ? msg : { ...msg, followUpOnly: true };
   }
 
   if (event === "issues" && (action === "labeled" || action === "opened")) {

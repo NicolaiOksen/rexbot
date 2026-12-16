@@ -60,6 +60,7 @@ export default function exec(config: ConnectorConfig, baseDir: string): Connecto
               labels: Array.isArray(m.labels) ? m.labels.map(str) : undefined,
               title: str(m.title) || undefined,
               url: str(m.url) || undefined,
+              followUpOnly: m.followUpOnly === true || undefined,
             })
             .catch((e) => ctx.log("emit:", e));
         }

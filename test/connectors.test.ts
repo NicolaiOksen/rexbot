@@ -56,9 +56,10 @@ test("github and linear drop their own comments and redelivered webhooks", async
   await g.start(hg.ctx);
   await g.post({ repo: "a/b", number: "1" }, "Done, @alice was mentioned");
   assert.deepEqual(gh.bodies, [{ body: "Done, @alice was mentioned" }]);
-  const comment = (id: number) => JSON.stringify({ action: "created", repository: { full_name: "a/b" }, issue: { number: 1 }, comment: { id, body: "@alice again", user: { login: "owner", type: "User" } } });
+  const comment = (id: number) => JSON.stringify({ action: "created", repository: { full_name: "a/b" }, issue: { number: 1 }, comment: { id, body: id === 557 ? "Done, @alice was mentioned" : "@alice again", user: { login: "owner", type: "User" } } });
   const deliver = (body: string, delivery: string) => hg.call(body, { "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": `sha256=${sign("s", body)}` });
   assert.deepEqual((await deliver(comment(555), "d1")).body, { own: true });
+  assert.deepEqual((await deliver(comment(557), "d3")).body, { own: true }, "echo that beats the post response is dropped by body");
   assert.equal((await deliver(comment(556), "d2")).status, 202);
   assert.deepEqual((await deliver(comment(556), "d2")).body, { duplicate: true });
   assert.equal(hg.emitted.length, 1);
@@ -69,9 +70,10 @@ test("github and linear drop their own comments and redelivered webhooks", async
   const hl = harness();
   await l.start(hl.ctx);
   await l.post({ issueId: "i1", parentId: "c0" }, "@alice done");
-  const lc = (id: string) => JSON.stringify({ type: "Comment", action: "create", data: { id, issueId: "i1", body: "@alice done" } });
+  const lc = (id: string) => JSON.stringify({ type: "Comment", action: "create", data: { id, issueId: "i1", body: id === "c-early" ? "@alice done" : "@alice again" } });
   const ldeliver = (body: string, delivery: string) => hl.call(body, { "linear-delivery": delivery, "linear-signature": sign("s", body) });
   assert.deepEqual((await ldeliver(lc("c-own"), "x1")).body, { own: true });
+  assert.deepEqual((await ldeliver(lc("c-early"), "x3")).body, { own: true }, "echo that beats the post response is dropped by body");
   assert.equal((await ldeliver(lc("c-other"), "x2")).status, 202);
   assert.deepEqual((await ldeliver(lc("c-other"), "x2")).body, { duplicate: true });
   assert.equal(hl.emitted.length, 1);
@@ -119,8 +121,9 @@ test("github: signature check, mention comments, bot labels, review requests, fa
   const comment = (text: string, user = { login: "octo", type: "User" }) =>
     githubMessage("issue_comment", { action: "created", repository: { full_name: "a/b" }, issue: { number: 1 }, comment: { body: text, user } }, o);
   assert.ok(comment("@rexbot hi"));
-  assert.equal(comment("no mention"), null);
-  assert.equal(comment("email alice@x.com"), null);
+  assert.equal(comment("no mention")?.followUpOnly, true, "unmentioned comments only follow up");
+  assert.equal(comment("@alice hi")?.followUpOnly, undefined);
+  assert.equal(comment("email alice@x.com")?.followUpOnly, true);
   assert.equal(comment("@alice hi", { login: "rexbot", type: "User" }), null, "own comments ignored");
   assert.equal(comment("@alice hi", { login: "dependabot", type: "Bot" }), null);
 
@@ -163,7 +166,7 @@ test("linear: signature and freshness, mention comments thread under the comment
   assert.deepEqual(issue("update", [{ id: "l1", name: "bot:alice" }], [])?.labels, ["bot:alice"]);
   assert.equal(issue("update", [{ id: "l1", name: "bot:alice" }], ["l1"]), null, "label already present");
   assert.equal(issue("update", [{ id: "l1", name: "bot:alice" }]), null, "update without label change");
-  assert.equal(linearMessage({ type: "Comment", action: "create", data: { body: "no mention", issueId: "i" } }, ["alice"]), null);
+  assert.equal(linearMessage({ type: "Comment", action: "create", data: { body: "no mention", issueId: "i" } }, ["alice"])?.followUpOnly, true);
 });
 
 test("webhook: bearer token, defaults, callback replies", async () => {

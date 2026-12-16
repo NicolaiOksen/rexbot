@@ -26,6 +26,8 @@ export default function slack(config: ConnectorConfig): Connector {
     let backoff = 1000;
     while (!stopped) {
       try {
+        // Inside the retry loop: a network error at boot must not stop the daemon.
+        botUser ||= str((await api("auth.test", botToken)).user_id);
         const { url } = await api("apps.connections.open", appToken);
         const closed = Promise.withResolvers<void>();
         socket = new WebSocket(str(url));
@@ -61,7 +63,6 @@ export default function slack(config: ConnectorConfig): Connector {
 
   return {
     async start(ctx) {
-      botUser = str((await api("auth.test", botToken)).user_id);
       void connect(ctx);
     },
     async post(address, text) {

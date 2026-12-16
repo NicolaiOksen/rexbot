@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
-import { BOT_NAME, expandHome, homeDir, loadBots, loadConfig } from "./config.ts";
+import { BOT_NAME, expandHome, homeDir, loadBots, loadConfig, loopbackUrl } from "./config.ts";
 import type { Job } from "./jobs.ts";
 import { FINISHED } from "./jobs.ts";
 import { RexCli } from "./rex.ts";
@@ -47,8 +47,7 @@ async function request(url: string, token: string, method: string, body?: unknow
 function daemonUrl(home: string): string {
   if (process.env.REXBOT_URL) return process.env.REXBOT_URL;
   const { host, port } = loadConfig(home).http;
-  const h = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
-  return `http://${h.includes(":") ? `[${h}]` : h}:${port}`;
+  return loopbackUrl(host, port);
 }
 
 const admin = (home: string) => (method: string, path: string, body?: unknown) => request(daemonUrl(home) + path, adminToken(home), method, body).then((r) => r.data);
@@ -158,8 +157,8 @@ export async function main(argv: string[]): Promise<number> {
     }
     case "jobs": {
       const { values } = parse({ all: { type: "boolean" } });
-      const jobs = (await admin(home)("GET", "/api/jobs")) as unknown as Job[];
-      for (const j of jobs.filter((j) => values.all || !FINISHED.has(j.state))) console.log(`${j.id}  ${j.bot.padEnd(12)} ${j.state.padEnd(9)} ${label(j)}`);
+      const jobs = (await admin(home)("GET", values.all ? "/api/jobs?all=1" : "/api/jobs")) as unknown as Job[];
+      for (const j of jobs) console.log(`${j.id}  ${j.bot.padEnd(12)} ${j.state.padEnd(9)} ${label(j)}`);
       return 0;
     }
     case "job":

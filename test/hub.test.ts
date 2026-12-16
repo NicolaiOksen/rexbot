@@ -111,7 +111,20 @@ test("follow-ups: answer an ask, type into a live program, start a child job whe
   assert.equal(child.parent, job.id);
   assert.equal(child.workdir, job.workdir);
   assert.equal(child.source.user.id, "u9");
-  assert.match(readFileSync(join(hub.store.jobDir(child.id), "prompt.md"), "utf8"), /Earlier in this thread[\s\S]*@alice migrate/);
+  const prompt = readFileSync(join(hub.store.jobDir(child.id), "prompt.md"), "utf8");
+  assert.match(prompt, /Earlier in this thread[\s\S]*@alice migrate/);
+  assert.match(prompt, /Person: pg\n[\s\S]*Person: yes, continue\n/, "answers and typed input carry over");
+});
+
+test("simultaneous follow-ups to an exited job start one child, not two", async () => {
+  const { hub, rex } = makeHub();
+  const job = (await hub.handle(msg("@alice migrate")))!;
+  await rex.exit("b1", 0);
+  const [a, b] = await Promise.all([hub.handle(msg("first")), hub.handle(msg("second"))]);
+  assert.equal(a!.id, b!.id);
+  assert.equal(hub.store.list().length, 2);
+  assert.equal(a!.parent, job.id);
+  assert.deepEqual(rex.sent, [{ block: "b2", text: "second" }]);
 });
 
 test("ask times out to undefined and resolves empty when the job ends", async () => {
@@ -137,6 +150,32 @@ test("followUpOnly messages never start a job", async () => {
   const { hub } = makeHub();
   assert.equal(await hub.handle(msg("@alice hello", { followUpOnly: true })), undefined);
   assert.equal(hub.store.list().length, 0);
+});
+
+test("followUpOnly never revives a finished job", async () => {
+  const { hub, rex } = makeHub();
+  await hub.handle(msg("@alice migrate"));
+  await rex.exit("b1", 0);
+  assert.equal(await hub.handle(msg("thanks, merged", { followUpOnly: true })), undefined);
+  assert.equal(hub.store.list().length, 1);
+  assert.equal(rex.windows.length, 1);
+});
+
+test("followUpOnly waiting on a start that fails does not start a child job", async () => {
+  const { hub, rex } = makeHub();
+  const { promise: gate, resolve } = Promise.withResolvers<void>();
+  rex.newWindow = async () => {
+    await gate;
+    throw new Error("rex is down");
+  };
+  const first = hub.handle(msg("@alice go"));
+  await new Promise((r) => setImmediate(r));
+  const waiting = hub.handle(msg("LGTM", { followUpOnly: true }));
+  resolve();
+  const job = (await first)!;
+  await waiting;
+  assert.equal(job.state, "failed");
+  assert.equal(hub.store.list().length, 1);
 });
 
 test("maxConcurrent queues jobs; queued jobs collect follow-ups and start when a slot frees", async () => {

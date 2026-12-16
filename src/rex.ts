@@ -127,11 +127,16 @@ export class RexCli implements Rex {
         const e = parseEvent(line);
         if (e) onEvent(e);
       });
-      child.on("exit", () => {
-        if (stopped) return;
+      let restarting = false;
+      const restart = () => {
+        if (stopped || restarting) return;
+        restarting = true;
         setTimeout(start, backoff);
         backoff = Math.min(backoff * 2, 30_000);
-      });
+      };
+      // A failed spawn emits `error` (and maybe `exit`); unhandled, it would crash the daemon.
+      child.on("error", restart);
+      child.on("exit", restart);
     };
     start();
     return {

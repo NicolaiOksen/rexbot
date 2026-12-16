@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import type { Job } from "../src/jobs.ts";
+import { type Job, JobStore } from "../src/jobs.ts";
 import { REXBOT_BIN, serve } from "../src/server.ts";
 import { FakeRex } from "./fake-rex.ts";
 import { tempHome } from "./helpers.ts";
@@ -146,6 +146,17 @@ test("operator CLI: send --wait, jobs, job, cancel, open; admin auth enforced", 
   assert.deepEqual(s.rex.closed, ["w1"]);
   assert.equal((await s.cli(["jobs"])).out, "");
   assert.equal((await s.cli(["send", "nobody", "x"])).code, 1);
+});
+
+test("a job the daemon died while starting is failed on the next start", async () => {
+  const home = tempHome({ alice: {} }, { config: { http: { port: 0 } } });
+  const store = new JobStore(home);
+  const job = store.create({ bot: "alice", prompt: "x", source: { connector: "cli", thread: "t", replyTo: null, user: { id: "u" } } });
+  job.state = "running";
+  store.save(job);
+  const d = await serve(home, { rex: new FakeRex(), port: 0, log: () => {} });
+  assert.equal(d.hub.store.jobs.get(job.id)!.state, "failed");
+  await d.stop();
 });
 
 test("init and bot new create a working home", async () => {
