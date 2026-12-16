@@ -161,6 +161,23 @@ test("followUpOnly never revives a finished job", async () => {
   assert.equal(rex.windows.length, 1);
 });
 
+test("followUpOnly waiting on a start that fails does not start a child job", async () => {
+  const { hub, rex } = makeHub();
+  const { promise: gate, resolve } = Promise.withResolvers<void>();
+  rex.newWindow = async () => {
+    await gate;
+    throw new Error("rex is down");
+  };
+  const first = hub.handle(msg("@alice go"));
+  await new Promise((r) => setImmediate(r));
+  const waiting = hub.handle(msg("LGTM", { followUpOnly: true }));
+  resolve();
+  const job = (await first)!;
+  await waiting;
+  assert.equal(job.state, "failed");
+  assert.equal(hub.store.list().length, 1);
+});
+
 test("maxConcurrent queues jobs; queued jobs collect follow-ups and start when a slot frees", async () => {
   const { hub, rex } = makeHub({ alice: { maxConcurrent: 1 } });
   const a = (await hub.handle(msg("@alice one", { thread: "a" })))!;

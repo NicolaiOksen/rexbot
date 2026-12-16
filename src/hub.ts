@@ -140,6 +140,7 @@ export class Hub {
       this.store.event(job, "input", msg.text);
       return job;
     }
+    if (msg.followUpOnly) return job; // the job ended while this message waited: never start a child for it
     const next = this.store.create({
       bot: job.bot,
       prompt: msg.text,
