@@ -249,7 +249,8 @@ export class Hub {
       if (record.state === "blocked" && !FINISHED.has(job.state)) {
         job.state = "needs_you";
         this.store.save(job);
-        if (this.lastBlocked.get(job.id) !== msg) {
+        // A reply in a schedule's report channel cannot reach the job, so the prompt waits in Rex and `rexbot jobs`.
+        if (this.lastBlocked.get(job.id) !== msg && !job.source.thread.startsWith("schedule:")) {
           this.lastBlocked.set(job.id, msg);
           await this.post(job, `Needs you: ${msg || "the agent is waiting for input."} Reply here to answer.`);
         }
@@ -449,7 +450,11 @@ export class Hub {
       const now = new Date();
       this.runDue(new Date(Math.max(last, now.getTime() - CATCH_UP_MS)), now);
       last = now.getTime();
-      writeFileSync(lastFile, String(last));
+      try {
+        writeFileSync(lastFile, String(last));
+      } catch (e) {
+        this.log("scheduler: saving last tick:", e);
+      }
       this.timer = setTimeout(tick, 60_000 - (Date.now() % 60_000) + 50);
     };
     tick();

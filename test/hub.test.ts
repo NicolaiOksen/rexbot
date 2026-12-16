@@ -321,7 +321,9 @@ test("automations start jobs that report to their address; reconcile settles sta
   const bot = hub.bots.get("alice")!;
   const job = await hub.runAutomation(bot, bot.automations[0], new Date("2026-01-01T09:00:00Z"));
   assert.equal(job.state, "running");
-  assert.equal(chat.posts.length, 0, "no start notice in the report channel");
+  await rex.status(job.rex!.block, "blocked", "Allow?");
+  assert.equal(job.state, "needs_you");
+  assert.equal(chat.posts.length, 0, "no start notice or unanswerable prompt in the report channel");
   assert.match(readFileSync(join(hub.store.jobDir(job.id), "prompt.md"), "utf8"), /Summarize/);
   await hub.done(job, "Digest ready", false);
   assert.deepEqual(chat.posts, [{ address: { room: "daily" }, text: "Digest ready" }]);
@@ -371,6 +373,19 @@ test("the scheduler only catches up slots missed since the last saved tick", () 
   first.hub.stop();
   assert.equal(first.hub.store.list().length, 1);
   assert.ok(Number(readFileSync(join(first.home, "last-tick"), "utf8")) > 0);
+});
+
+test("a last-tick file the scheduler cannot write is logged, not thrown", () => {
+  const { hub, home } = makeHub();
+  writeFileSync(join(home, "last-tick"), "0", { mode: 0o444 });
+  const logs: unknown[][] = [];
+  hub.log = (...a) => void logs.push(a);
+  try {
+    hub.startScheduler();
+  } finally {
+    hub.stop();
+  }
+  assert.match(String(logs[0]?.[0]), /last tick/);
 });
 
 test("loadBots rejects agent commands the `env` prefix would misread", () => {
