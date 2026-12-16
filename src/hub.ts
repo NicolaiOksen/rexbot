@@ -201,18 +201,17 @@ export class Hub {
     const promptFile = join(this.store.jobDir(job.id), "prompt.md");
     writeFileSync(promptFile, prompt);
 
-    const session = await this.o.rex.ensureSession(`rexbot:${bot.name}`, bot.dir);
-    this.watch(session);
     const title = (job.source.title ?? job.prompt).split("\n")[0].slice(0, 40).trim() || job.id;
     const win = await this.o.rex.newWindow({
-      session,
+      sessionLabel: `rexbot:${bot.name}`,
       label: title,
       cwd: job.workdir,
       argv: agentArgv(bot.agent, { prompt, promptFile, workdir: job.workdir, jobId: job.id, bot: bot.name }),
       env: { REXBOT_URL: this.o.url, REXBOT_JOB: job.id, REXBOT_HOME: this.o.home, PATH: `${dirname(this.o.rexbotBin)}:${process.env.PATH ?? ""}` },
     });
-    job.rex = { session, ...win };
-    this.store.event(job, "started", `rex ${session} ${win.window}`);
+    this.watch(win.session);
+    job.rex = win;
+    this.store.event(job, "started", `rex ${win.session} ${win.window}`);
     // A schedule's address is a channel, not a person waiting on an acknowledgement.
     if (!job.source.thread.startsWith("schedule:")) {
       await this.post(job, `On it. Job \`${job.id}\` is running in Rex session \`rexbot:${bot.name}\`. Reply here to add context.`);

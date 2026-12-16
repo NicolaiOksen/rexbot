@@ -12,12 +12,9 @@ export class FakeRex implements Rex {
   /** The hub's awaitable event handler, so tests settle on the handler itself rather than a delay. */
   handler?: (e: RexBlockEvent) => Promise<void>;
 
-  async ensureSession(label: string): Promise<string> {
-    return `s-${label}`;
-  }
   async newWindow(o: NewWindow): Promise<RexWindow> {
     const n = this.windows.length + 1;
-    const w = { window: `w${n}`, block: `b${n}` };
+    const w = { session: `s-${o.sessionLabel}`, window: `w${n}`, block: `b${n}` };
     this.windows.push({ ...o, ...w });
     this.procs.set(w.block, { alive: true, exitCode: null });
     return w;

@@ -40,14 +40,39 @@ esac
   await assert.rejects(rex.process("s", "down"), /connection refused/);
 });
 
-test("RexCli.newWindow passes the environment as an `env K=V` command prefix, not an --env flag", async () => {
+function fakeRex(sessions: string) {
   const dir = mkdtempSync(join(tmpdir(), "rexbot-rex-"));
   const bin = join(dir, "rex");
-  writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/argv"\necho '{"window_id":"w1","block_ids":["b1"]}'\n`);
+  writeFileSync(
+    bin,
+    `#!/bin/sh
+printf '%s\\n' "$@" > "${dir}/argv.$1"
+case "$1" in
+  ls) echo '${sessions}' ;;
+  new) echo '{"session_id":"s9","initial_windows":[{"window_id":"w1","block_ids":["b1"]}]}' ;;
+  *) echo '{"window_id":"w2","block_ids":["b2"]}' ;;
+esac
+`,
+  );
   chmodSync(bin, 0o755);
-  const w = await new RexCli(bin).newWindow({ label: "job", session: "s", cwd: "/tmp", env: { A: "1", B: "x y" }, argv: ["agent", "--flag"] });
-  assert.deepEqual(w, { window: "w1", block: "b1" });
-  const argv = readFileSync(join(dir, "argv"), "utf8").trimEnd().split("\n");
-  assert.ok(!argv.includes("--env"));
-  assert.deepEqual(argv.slice(argv.indexOf("--") + 1), ["env", "A=1", "B=x y", "agent", "--flag"]);
+  const argv = (cmd: string) => readFileSync(join(dir, `argv.${cmd}`), "utf8").trimEnd().split("\n");
+  return { rex: new RexCli(bin), argv };
+}
+const job = { sessionLabel: "rexbot:a", label: "job", cwd: "/tmp", env: { A: "1", B: "x y" }, argv: ["agent", "--flag"] };
+
+test("RexCli.newWindow passes the environment as an `env K=V` command prefix, not an --env flag", async () => {
+  const { rex, argv } = fakeRex('{"sessions":[{"session_id":"s1","label":"rexbot:a"}]}');
+  assert.deepEqual(await rex.newWindow(job), { session: "s1", window: "w2", block: "b2" });
+  const a = argv("window");
+  assert.ok(!a.includes("--env"));
+  assert.deepEqual(a.slice(a.indexOf("--") + 1), ["env", "A=1", "B=x y", "agent", "--flag"]);
+});
+
+test("RexCli.newWindow creates a missing session around the job, with no extra shell window", async () => {
+  const { rex, argv } = fakeRex('{"sessions":[]}');
+  assert.deepEqual(await rex.newWindow(job), { session: "s9", window: "w1", block: "b1" });
+  const a = argv("new");
+  assert.deepEqual(a.slice(a.indexOf("--") + 1), ["env", "A=1", "B=x y", "agent", "--flag"]);
+  assert.equal(a[a.indexOf("--window") + 1], "job");
+  assert.ok(a.includes("--keep-open"));
 });
