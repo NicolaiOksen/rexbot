@@ -392,7 +392,7 @@ export class Hub {
   /** Resume watching jobs that were running when the daemon stopped, and settle the ones that ended. */
   async reconcile(): Promise<void> {
     for (const job of this.store.list()) {
-      if (!ACTIVE.has(job.state) || !job.rex) continue;
+      if (!job.rex) continue;
       let p: RexProcess | null;
       try {
         p = await this.o.rex.process(job.rex.session, job.rex.block);
@@ -402,10 +402,10 @@ export class Hub {
         continue;
       }
       if (!p) {
-        await this.finish(job, "canceled", "The job's Rex window is gone.");
+        if (ACTIVE.has(job.state)) await this.finish(job, "canceled", "The job's Rex window is gone.");
         job.rex = undefined;
         this.store.save(job);
-      } else if (!p.alive) {
+      } else if (!p.alive && ACTIVE.has(job.state)) {
         job.exitCode = p.exitCode;
         await this.finish(job, p.exitCode === 0 ? "done" : "failed");
       }

@@ -335,6 +335,17 @@ test("reconcile keeps watching a finished job's open window and stops once it cl
   assert.equal(rex.listeners.size, 0);
 });
 
+test("reconcile stops watching a finished job whose window vanished while the daemon was down", async () => {
+  const { hub, rex } = makeHub();
+  const job = (await hub.handle(msg("@alice go")))!;
+  await rex.exit(job.rex!.block, 0);
+  rex.procs.delete(job.rex!.block);
+  await hub.reconcile();
+  assert.equal(job.rex, undefined);
+  assert.equal(job.state, "done");
+  assert.equal(rex.listeners.size, 0);
+});
+
 test("a person working in a finished job's window keeps it open past cleanupDays", async () => {
   const { hub, rex } = makeHub({ alice: { cleanupDays: 2 } });
   const job = (await hub.handle(msg("@alice go")))!;
