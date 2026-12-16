@@ -8,7 +8,7 @@ import { agentArgv } from "../src/agent.ts";
 import { loadBots } from "../src/config.ts";
 import { Hub } from "../src/hub.ts";
 import { JobStore } from "../src/jobs.ts";
-import { makeHub, msg } from "./helpers.ts";
+import { makeHub, msg, tempHome } from "./helpers.ts";
 
 test("routes by mention, label, explicit bot and connector default; ignores the rest", async () => {
   const { hub } = makeHub({ alice: {}, bob: {} }, { chat: { type: "test", defaultBot: "bob" } });
@@ -329,4 +329,10 @@ test("automations start jobs that report to their address; reconcile settles sta
   const restarted = new Hub({ ...hub.o, bots: loadBots(home), store: new JobStore(home), log: () => {} });
   await restarted.reconcile();
   assert.equal(restarted.store.jobs.get(job.id)?.state, "done");
+});
+
+test("loadBots rejects agent commands the `env` prefix would misread", () => {
+  for (const command of [[], ["-x", "a"], ["/opt/x=y/agent"]]) {
+    assert.throws(() => loadBots(tempHome({ alice: { agent: { command } } })), /agent/);
+  }
 });
