@@ -318,14 +318,34 @@ test("reconcile cleans worktrees at most hourly", async () => {
   assert.equal(cleans, 1);
 });
 
-test("reconcile stops event streams of sessions with no active job", async () => {
+test("reconcile keeps watching a finished job's open window and stops once it closes", async () => {
   const { hub, rex } = makeHub();
   const job = (await hub.handle(msg("@alice go")))!;
   await hub.reconcile();
   assert.equal(rex.listeners.size, 1);
   await rex.exit(job.rex!.block, 0);
+  // A restarted daemon has no streams yet.
+  rex.listeners.clear();
+  hub.streams.clear();
+  await hub.reconcile();
+  assert.equal(rex.listeners.size, 1, "a person may still work in the finished job's window");
+  await rex.emit(job.rex!.block, "closed", {});
+  assert.equal(job.rex, undefined);
   await hub.reconcile();
   assert.equal(rex.listeners.size, 0);
+});
+
+test("a person working in a finished job's window keeps it open past cleanupDays", async () => {
+  const { hub, rex } = makeHub({ alice: { cleanupDays: 2 } });
+  const job = (await hub.handle(msg("@alice go")))!;
+  await hub.finish(job, "done", "ok");
+  const finished = job.events.find((e) => e.kind === "finished")!;
+  finished.at = new Date(Date.now() - 3 * 24 * 3600_000).toISOString();
+  await rex.status(job.rex!.block, "working");
+  await hub.cleanWorktrees();
+  assert.deepEqual(rex.closed, [], "recent activity after the job finished keeps the window");
+  await hub.cleanWorktrees(Date.now() + 3 * 24 * 3600_000);
+  assert.deepEqual(rex.closed, ["w1"]);
 });
 
 test("a Rex error neither cancels a job nor starts a second agent on follow-up", async () => {

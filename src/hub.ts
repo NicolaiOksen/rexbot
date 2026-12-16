@@ -141,8 +141,6 @@ export class Hub {
     if (newer && newer !== job) return this.followUp(newer, msg);
     if (job.rex && proc?.alive) {
       await this.o.rex.send(job.rex.session, job.rex.block, msg.text);
-      // Reconcile stops streams of sessions with no active job; this job is active again.
-      this.watch(job.rex.session);
       if (job.state !== "running") this.lastBlocked.delete(job.id);
       job.state = "running";
       this.store.event(job, "input", msg.text);
@@ -273,8 +271,11 @@ export class Hub {
       const code = typeof e.payload.exit_code === "number" ? e.payload.exit_code : null;
       job.exitCode = code;
       await this.finish(job, code === 0 ? "done" : "failed");
-    } else if (e.name === "closed" && !FINISHED.has(job.state)) {
-      await this.finish(job, "canceled", "The job's Rex window was closed.");
+    } else if (e.name === "closed") {
+      if (!FINISHED.has(job.state)) await this.finish(job, "canceled", "The job's Rex window was closed.");
+      // Nothing is left to watch or clean up; reconcile stops the stream once no job holds a window in its session.
+      job.rex = undefined;
+      this.store.save(job);
     }
   }
 
@@ -400,15 +401,20 @@ export class Hub {
         this.log(`reconcile ${job.id}:`, e);
         continue;
       }
-      if (!p) await this.finish(job, "canceled", "The job's Rex window is gone.");
-      else if (!p.alive) {
+      if (!p) {
+        await this.finish(job, "canceled", "The job's Rex window is gone.");
+        job.rex = undefined;
+        this.store.save(job);
+      } else if (!p.alive) {
         job.exitCode = p.exitCode;
         await this.finish(job, p.exitCode === 0 ? "done" : "failed");
-      } else this.watch(job.rex.session);
+      }
     }
     await this.pump();
-    // A closed session's stream would otherwise restart `rex events` forever.
-    const live = new Set(this.store.list().flatMap((j) => (ACTIVE.has(j.state) && j.rex ? [j.rex.session] : [])));
+    // Every window stays watched, a finished job's too: a person working in it is activity cleanWorktrees must see.
+    // A closed session's stream would otherwise restart `rex events` forever, so closed windows drop their job's `rex`.
+    const live = new Set(this.store.list().flatMap((j) => (j.rex ? [j.rex.session] : [])));
+    for (const session of live) this.watch(session);
     for (const [session, stream] of this.streams) {
       if (live.has(session)) continue;
       stream.stop();
@@ -426,9 +432,9 @@ export class Hub {
    * until then), and remove the worktree once all its jobs qualify. The branch is kept, so a follow-up can restore it.
    */
   async cleanWorktrees(now = Date.now()): Promise<void> {
-    // From the `finished` event, not updatedAt: closing the window below and late Rex status events re-save the job.
+    // From the latest `finished` or `status` event, not updatedAt: a person taking over the window moves it, and closing the window below re-saves the job.
     const expired = (j: Job) =>
-      FINISHED.has(j.state) && now - Date.parse(j.events.findLast((e) => e.kind === "finished")?.at ?? j.updatedAt) >= (this.bots.get(j.bot)?.cleanupDays ?? 7) * DAY_MS;
+      FINISHED.has(j.state) && now - Date.parse(j.events.findLast((e) => e.kind === "finished" || e.kind === "status")?.at ?? j.updatedAt) >= (this.bots.get(j.bot)?.cleanupDays ?? 7) * DAY_MS;
     for (const j of this.store.list()) {
       if (!j.rex || !expired(j)) continue;
       // Dropping `rex` records the close across restarts; a follow-up then starts a child job. Rex down: retry next sweep.

@@ -100,8 +100,9 @@ every bot).
   finished over `cleanupDays` (default 7) days ago are removed (only if clean, checked hourly); the branch stays, and a follow-up
   restores the worktree from it. Without `repo`, jobs run
   in `workdir` (default: the bot folder).
-- `cleanupDays`: after this many days a finished job's Rex window is closed (an interactive agent
-  waits at its prompt for follow-ups until then), and its worktree removed.
+- `cleanupDays`: after this many days without activity (counted from the job finishing, or from the
+  last status change a person's work in its window causes) a finished job's Rex window is closed (an
+  interactive agent waits at its prompt for follow-ups until then), and its worktree removed.
 - `allow` and `postTo` must be lists of strings.
 - Schedules are 5-field cron (`* , - /`), local time.
 
@@ -156,7 +157,7 @@ still alive (an interactive agent) returns to `running` on a follow-up.
 | `rexbot ask` | `needs_you`, post the question; the command blocks until a thread reply answers it |
 | `rexbot done [--failed]` | `done` / `failed`, post the summary |
 | Program exits | `done` if exit 0 else `failed` |
-| Window closed by a person | `canceled` |
+| Window closed by a person | `canceled` (a finished job just forgets its window) |
 | Missed event (stream gap, daemon restart) | Every 30 s, active jobs whose program exited or whose window vanished are settled |
 
 When a job finishes and the agent never replied, the tail of the terminal is posted.
