@@ -3,11 +3,12 @@ import { pathToFileURL } from "node:url";
 import type { Connector, ConnectorConfig, ConnectorFactory } from "../types.ts";
 import exec from "./exec.ts";
 import github from "./github.ts";
+import jira from "./jira.ts";
 import linear from "./linear.ts";
 import slack from "./slack.ts";
 import webhook from "./webhook.ts";
 
-export const builtins: Record<string, ConnectorFactory> = { slack, github, linear, webhook, exec };
+export const builtins: Record<string, ConnectorFactory> = { slack, github, jira, linear, webhook, exec };
 
 /** Instantiate a connector from its config. `module` loads `path` (relative to `baseDir`) and calls its default export. */
 export async function createConnector(config: ConnectorConfig, baseDir: string): Promise<Connector> {

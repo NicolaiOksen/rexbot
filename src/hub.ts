@@ -80,7 +80,8 @@ export class Hub {
     if (!this.authorized(bot, msg)) {
       this.log(`refused ${msg.connector}:${msg.user.id} for bot ${bot.name}`);
       const key = `${bot.name}/${msg.connector}:${msg.user.id}`;
-      if (msg.replyTo && !this.refused.has(key)) {
+      // A refused assignment must not make the Jira service account write to the issue.
+      if (msg.replyTo && this.o.connectorConfigs[msg.connector]?.type !== "jira" && !this.refused.has(key)) {
         this.refused.add(key);
         await this.postTo(msg.connector, msg.replyTo, `I only take requests from people my owner allows. Ask them to add \`${msg.connector}:${msg.user.id}\` to ${bot.name}'s allow list.`);
       }
@@ -93,6 +94,13 @@ export class Hub {
     });
     await this.pump();
     return job;
+  }
+
+  jiraConnectors(bot: string): string[] {
+    return Object.keys(this.o.connectorConfigs).filter((name) => {
+      const cfg = this.o.connectorConfigs[name];
+      return cfg.type === "jira" && cfg.bot === bot;
+    });
   }
 
   resolveBot(msg: Inbound): BotConfig | undefined {
@@ -118,6 +126,7 @@ export class Hub {
   }
 
   async followUp(job: Job, msg: Inbound): Promise<Job> {
+    if (msg.followUpOnly && FINISHED.has(job.state)) return job;
     if (job.ask && job.ask.answer === undefined) {
       job.ask.answer = msg.text;
       job.state = "running";
@@ -140,7 +149,10 @@ export class Hub {
     const newer = this.store.forThread(msg.connector, msg.thread);
     if (newer && newer !== job) return this.followUp(newer, msg);
     if (job.rex && proc?.alive) {
+      // The job can finish with its interactive agent still alive during either Rex call.
+      if (msg.followUpOnly && FINISHED.has(job.state)) return job;
       await this.o.rex.send(job.rex.session, job.rex.block, msg.text);
+      if (msg.followUpOnly && FINISHED.has(job.state)) return job;
       if (job.state !== "running") this.lastBlocked.delete(job.id);
       job.state = "running";
       this.store.event(job, "input", msg.text);
@@ -201,7 +213,7 @@ export class Hub {
     }
     const soulPath = join(bot.dir, "SOUL.md");
     const soul = existsSync(soulPath) ? readFileSync(soulPath, "utf8") : "";
-    const prompt = composePrompt(bot, job, soul, job.parent ? this.history(job.parent) : undefined);
+    const prompt = composePrompt(bot, job, soul, job.parent ? this.history(job.parent) : undefined, this.jiraConnectors(bot.name));
     const promptFile = join(this.store.jobDir(job.id), "prompt.md");
     writeFileSync(promptFile, prompt);
 

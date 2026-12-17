@@ -9,7 +9,7 @@ export const FINISHED: ReadonlySet<JobState> = new Set(["done", "failed", "cance
 
 export interface JobEvent {
   at: string;
-  kind: "created" | "started" | "reply" | "ask" | "answer" | "input" | "status" | "finished" | "error";
+  kind: "created" | "started" | "reply" | "ask" | "answer" | "input" | "status" | "jira" | "finished" | "error";
   text: string;
 }
 
