@@ -8,7 +8,7 @@ import { FINISHED } from "./jobs.ts";
 import { RexCli } from "./rex.ts";
 import { adminToken, serve } from "./server.ts";
 
-const USAGE = `rexbot — Rex bots driven from Slack, GitHub, Linear, webhooks and more
+const USAGE = `rexbot — Rex bots driven from Slack, GitHub, Jira, Linear, webhooks and more
 
 Operator:
   rexbot init
@@ -26,6 +26,10 @@ Inside a job (uses REXBOT_URL, REXBOT_JOB):
   rexbot ask QUESTION [--option X]...
   rexbot done [SUMMARY] [--failed]
   rexbot post --connector C --address JSON TEXT
+  rexbot jira get [KEY] [--connector C]
+  rexbot jira edit FIELDS_JSON [--connector C]
+  rexbot jira transitions [--connector C]
+  rexbot jira transition ID [--connector C]
 
 TEXT of "-" reads stdin. State lives in $REXBOT_HOME (default ~/.rexbot).`;
 
@@ -199,6 +203,19 @@ export async function main(argv: string[]): Promise<number> {
           return answer ? 0 : 1;
         }
       }
+    }
+    case "jira": {
+      const { values, positionals } = parse({ connector: { type: "string" } });
+      const [action, arg, ...extra] = positionals;
+      const body: Json = { action, connector: values.connector };
+      if (extra.length) throw new UsageError("too many arguments for jira");
+      if (action === "get") body.key = arg;
+      else if (action === "edit" && arg) body.fields = JSON.parse(text([arg], "FIELDS_JSON"));
+      else if (action === "transition" && arg) body.id = arg;
+      else if (action !== "transitions" || arg !== undefined) throw new UsageError("jira get [KEY] | edit FIELDS_JSON | transitions | transition ID");
+      const { data } = await jobClient(home)("POST", "/jira", body);
+      console.log(JSON.stringify(data, null, 2));
+      return 0;
     }
     case "post": {
       const { values, positionals } = parse({ connector: { type: "string" }, address: { type: "string" } });

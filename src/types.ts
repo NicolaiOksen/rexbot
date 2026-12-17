@@ -55,6 +55,8 @@ export interface ConnectorContext {
 export interface Connector {
   start(ctx: ConnectorContext): Promise<void>;
   post(address: Address, text: string): Promise<void>;
+  /** The daemon supplies the original Jira address, never the calling agent. */
+  jira?(source: Address | null, request: Record<string, unknown>): Promise<unknown>;
   stop?(): Promise<void>;
 }
 

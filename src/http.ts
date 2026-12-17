@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { Hub } from "./hub.ts";
-import { FINISHED } from "./jobs.ts";
+import { ACTIVE, FINISHED } from "./jobs.ts";
 import type { HttpHandler, HttpRequest, HttpResponse, Json } from "./types.ts";
 
 const MAX_BODY = 1024 * 1024;
@@ -82,10 +82,35 @@ export function createApi(hub: Hub, adminToken: string, hooks: Map<string, HttpH
         case "POST done":
           await hub.done(job, text || undefined, b.failed === true);
           return { status: 200, body: { ok: true } };
+        case "POST jira": {
+          if (!ACTIVE.has(job.state)) return { status: 409, body: { error: "job is not active" } };
+          const sites = hub.jiraConnectors(job.bot);
+          const source = job.source;
+          const { connector: selected, ...action } = b;
+          const name = selected ?? (sites.includes(source.connector) ? source.connector : sites.length === 1 ? sites[0] : undefined);
+          if (!name && sites.length > 1) return { status: 400, body: { error: "select a Jira site with --connector" } };
+          if (typeof name !== "string" || !sites.includes(name)) return { status: 403, body: { error: "Jira connector not allowed for this bot" } };
+          const connector = hub.o.connectors.get(name);
+          if (!connector?.jira) return { status: 403, body: { error: "Jira unavailable" } };
+          // Scheduled reports can have a Jira address but are not Jira-originated jobs.
+          const address = source.connector === name && !source.thread.startsWith("schedule:") ? source.replyTo : null;
+          if (!address && action.action !== "get") return { status: 403, body: { error: "only the originating Jira issue can be changed" } };
+          try {
+            const result = await connector.jira(address, action);
+            if (action.action === "edit" || action.action === "transition") {
+              const what = action.action === "edit" ? `edit ${Object.keys(action.fields as object).join(", ")}` : `transition ${action.id}`;
+              hub.store.event(job, "jira", `${name} issue ${address?.issueId}: ${what}`);
+            }
+            return { status: 200, body: result ?? { ok: true } };
+          } catch (e) {
+            return { status: 400, body: { error: (e as Error).message } };
+          }
+        }
         case "POST post": {
           if (typeof b.connector !== "string" || !b.address || typeof b.address !== "object" || !text) {
             return { status: 400, body: { error: "connector, address and text required" } };
           }
+          if (hub.o.connectorConfigs[b.connector]?.type === "jira") return { status: 403, body: { error: "use reply on the originating Jira issue" } };
           if (!hub.bots.get(job.bot)?.postTo.includes(b.connector)) return { status: 403, body: { error: `bot ${job.bot} may not post to "${b.connector}" (add it to postTo)` } };
           await hub.postTo(b.connector, b.address as Record<string, Json>, text);
           return { status: 200, body: { ok: true } };

@@ -34,7 +34,16 @@ export async function serve(home: string, opts: { rex?: Rex; port?: number; log?
   const log = opts.log ?? ((...a: unknown[]) => console.error(new Date().toISOString(), ...a));
 
   const connectors = new Map<string, Connector>();
-  for (const [name, c] of Object.entries(config.connectors)) connectors.set(name, await createConnector(c, home));
+  for (const [name, c] of Object.entries(config.connectors)) {
+    const connector = await createConnector(c, home);
+    if (c.type === "jira") {
+      if (!bots.some((b) => b.name === c.bot)) throw new Error(`jira connector: unknown bot "${c.bot}"`);
+      if (bots.some((b) => b.automations.some((a) => a.reportTo?.connector === name))) {
+        throw new Error(`jira connector "${name}" cannot be a scheduled report target; only the originating issue accepts replies`);
+      }
+    }
+    connectors.set(name, connector);
+  }
 
   const hooks = new Map<string, HttpHandler>();
   const host = config.http.host;

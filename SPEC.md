@@ -128,7 +128,7 @@ flowchart LR
 2. **Authorization.** Allowed when the connector is trusted (schedule, CLI, token-checked
    webhook, `trusted: true` on an exec/module instance), or `<connector>:<user id>`,
    `<connector>:*` or `*` is in the bot's or connector's `allow`. Refused requests get
-   one reply naming the identity to add.
+   one reply naming the identity to add, except Jira assignments, which are refused silently.
 3. **Follow-ups** to a thread's job: answer a pending `rexbot ask`; else type the text into
    the job's terminal if its program is alive (job goes back to `running`); else start a
    new job that reuses the parent's worktree.
@@ -169,7 +169,12 @@ When a job finishes and the agent never replied, the tail of the terminal is pos
 | `rexbot reply TEXT` | Post to the job's thread. |
 | `rexbot ask QUESTION [--option X]...` | Post a question, wait, print the answer. |
 | `rexbot done [SUMMARY] [--failed]` | Finish the job and post the summary. |
-| `rexbot post --connector C --address JSON TEXT` | Post through a connector listed in the bot's `postTo`. |
+| `rexbot post --connector C --address JSON TEXT` | Post through a connector listed in the bot's `postTo` (except Jira). |
+| `rexbot jira get [KEY]` | Look up an allowed issue by key, or the job's source issue. |
+| `rexbot jira edit FIELDS_JSON` | Edit allowed fields on the source issue. |
+| `rexbot jira transitions` / `rexbot jira transition ID` | List or apply an allowed workflow transition on the source issue. |
+
+Jira commands require an active job of the connector's configured bot. Use `--connector NAME` to select a site. Edits and transitions are automatic, disabled unless explicitly allowed, and recorded in the job log.
 
 Callbacks other than `done` are refused (409) once the job is finished.
 
@@ -194,7 +199,7 @@ Callbacks other than `done` are refused (409) once the job is finished.
 | --- | --- | --- |
 | `POST /hooks/<connector>` | Connector-specific (HMAC / token) | Inbound webhooks |
 | `GET /api/jobs` (active jobs, no event logs; `?all=1` includes finished ones), `GET /api/jobs/<id>`, `POST /api/messages`, `POST /api/jobs/<id>/cancel` | admin token | Operator CLI |
-| `POST /api/jobs/<id>/{reply,ask,done,post}`, `GET /api/jobs/<id>/asks/<ask>` | job token | Agent callbacks |
+| `POST /api/jobs/<id>/{reply,ask,done,post,jira}`, `GET /api/jobs/<id>/asks/<ask>` | job token | Agent callbacks |
 
 ## Connector interface
 
@@ -202,6 +207,7 @@ Callbacks other than `done` are refused (409) once the job is finished.
 interface Connector {
   start(ctx: ConnectorContext): Promise<void>; // ctx.emit(message), ctx.route(httpHandler), ctx.log
   post(address: Address, text: string): Promise<void>;
+  jira?(source: Address | null, request: Record<string, unknown>): Promise<unknown>;
   stop?(): Promise<void>;
 }
 ```
@@ -213,12 +219,13 @@ interface Connector {
 | `slack` | Socket Mode: `app_mention`, DMs; thread = channel + thread ts | `chat.postMessage` in thread |
 | `github` | Webhook (HMAC `X-Hub-Signature-256`): issue/PR comments mentioning the bot (unmentioned ones steer the thread's unfinished job), `bot:<name>` labels, review requests to `login`, failed workflow runs (`ciBot`) | Issue/PR comment |
 | `linear` | Webhook (HMAC `Linear-Signature`): comments mentioning the bot (unmentioned ones steer the thread's unfinished job), `bot:<name>` labels | `commentCreate` |
+| `jira` | Jira Cloud webhook (HMAC `X-Hub-Signature`): new assignments to the Jira bot account, public comments on unfinished jobs; thread = site and issue ID | Issue comment, field edits, transitions |
 | `webhook` | `POST /hooks/<name>` `{text, bot?, user?, thread?, callbackUrl?}` with `Authorization: Bearer` | POST `{thread, text}` to `callbackUrl` |
 | `exec` | JSON lines on the program's stdout | JSON lines on its stdin |
 | `module` | The module's own `start` | The module's own `post` |
 
 Connectors drop redelivered events (GitHub `X-GitHub-Delivery`, Linear `Linear-Delivery`, Slack
-`event_id`) and their own posts (Slack `bot_id`/bot user; GitHub and Linear by the ids of comments
+`event_id`, Jira issue creation, changelog and comment IDs) and their own posts (Jira account ID; Slack `bot_id`/bot user; GitHub and Linear by the ids of comments
 they created), so a bot never answers itself.
 
 ### exec protocol (JSON lines)

@@ -163,6 +163,23 @@ test("followUpOnly never revives a finished job", async () => {
   assert.equal(rex.windows.length, 1);
 });
 
+test("a comment racing with completion must not reopen an interactive job", async () => {
+  for (const step of ["process", "send"]) {
+    const { hub, rex } = makeHub();
+    const job = (await hub.handle(msg("@alice go")))!;
+    const finish = async () => hub.done(job, "Done", false);
+    if (step === "process") rex.process = async () => {
+      await finish();
+      return { alive: true, exitCode: null };
+    };
+    else rex.send = finish;
+    await hub.handle(msg("late comment", { followUpOnly: true }));
+    assert.equal(job.state, "done");
+    assert.equal(rex.sent.length, 0);
+    assert.equal(job.events.at(-1)?.kind, "finished");
+  }
+});
+
 test("followUpOnly waiting on a start that fails does not start a child job", async () => {
   const { hub, rex } = makeHub();
   const { promise: gate, resolve } = Promise.withResolvers<void>();
